@@ -57,6 +57,81 @@ func defaultPDFMetadata() -> [CFString: Any] {
     ]
 }
 
+// MARK: - Arguments
+
+struct Options: Equatable {
+    var input: String?
+    var output: String?
+    var inplace = false
+    var recursive = false
+    var debug = false
+    var redoOCR = false
+    var help = false
+}
+
+struct UsageError: Error, Equatable {
+    let message: String
+}
+
+/// Parses arguments without the program name. Options may appear anywhere; "--" ends them.
+func parseArguments(_ arguments: [String]) throws -> Options {
+    var options = Options()
+    var positional: [String] = []
+    var optionsEnded = false
+
+    for argument in arguments {
+        if optionsEnded || !argument.hasPrefix("-") {
+            positional.append(argument)
+            continue
+        }
+        switch argument {
+        case "--": optionsEnded = true
+        case "--inplace": options.inplace = true
+        case "--recursive", "-r": options.recursive = true
+        case "--debug": options.debug = true
+        case "--redo-ocr": options.redoOCR = true
+        case "--help", "-h": options.help = true
+        default: throw UsageError(message: "Unknown option '\(argument)'")
+        }
+    }
+
+    if options.help { return options }
+    guard let input = positional.first else {
+        throw UsageError(message: "No input file or directory specified")
+    }
+    guard positional.count <= 2 else {
+        throw UsageError(message: "Unexpected argument '\(positional[2])'")
+    }
+    options.input = input
+    options.output = positional.count == 2 ? positional[1] : nil
+    return options
+}
+
+func printUsage() {
+    print("Usage:")
+    print("  Single file:  macocrpdf <input_file> [<output_pdf>] [--debug] [--redo-ocr]")
+    print("  Directory:    macocrpdf <input_dir> [<output_dir>] [--inplace] [--recursive | -r] [--debug] [--redo-ocr]")
+    print("")
+    print("Single file mode:")
+    print("  Supports image files (PNG, JPG, etc.) and PDF files")
+    print("  If output_pdf is omitted, saves as <input_stem>_ocr.pdf in the same directory")
+    print("  (<input_file>_ocr.pdf for an image next to another supported file with the same stem)")
+    print("  PDF files with existing text layers will be skipped")
+    print("")
+    print("Directory mode:")
+    print("  Default:       Creates <input_dir>-ocr/ with processed files")
+    print("  Custom output: Uses specified output directory")
+    print("  --inplace:     Moves originals to <input_dir>-source/, replaces with OCR versions")
+    print("  --recursive:   Process files in subdirectories")
+    print("  -r:            Alias for --recursive")
+    print("  --redo-ocr:    Redo OCR for PDFs that already have a text layer (preserves original quality)")
+    print("")
+    print("Other options:")
+    print("  --debug:       Print details of the processing")
+    print("  --help, -h:    Show this help")
+    print("  --:            Treat all following arguments as paths")
+}
+
 // MARK: - Batch Processing Support
 
 enum OCRError: Error {
@@ -99,6 +174,8 @@ func pdfHasTextLayer(pdfURL: URL) -> Bool {
     guard let pdfDoc = suppressingStderr({ PDFDocument(url: pdfURL) }) else {
         return false
     }
+    // Nothing can be read from a locked PDF; processPDF reports it
+    guard !pdfDoc.isLocked else { return false }
 
     for pageIndex in 0..<pdfDoc.pageCount {
         guard let page = pdfDoc.page(at: pageIndex) else { continue }
@@ -111,6 +188,14 @@ func pdfHasTextLayer(pdfURL: URL) -> Bool {
     return false
 }
 
+/// Follows symlinks. False only if there is something else at `path`, such as a directory:
+/// a broken link must be reported as a failure, not silently ignored.
+func canBeFile(_ path: String) -> Bool {
+    var info = stat()
+    guard stat(path, &info) == 0 else { return true }
+    return info.st_mode & S_IFMT == S_IFREG
+}
+
 func discoverFiles(in directory: String, recursive: Bool = false) -> [URL] {
     let fileManager = FileManager.default
     let dirURL = URL(fileURLWithPath: directory)
@@ -120,13 +205,10 @@ func discoverFiles(in directory: String, recursive: Bool = false) -> [URL] {
     if recursive {
         if let enumerator = fileManager.enumerator(
             at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) {
             for case let url as URL in enumerator {
-                if let isDirectory = try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, isDirectory {
-                    continue
-                }
                 contents.append(url)
             }
         }
@@ -142,7 +224,7 @@ func discoverFiles(in directory: String, recursive: Bool = false) -> [URL] {
 
     let supportedExtensions = ["pdf", "png", "jpg", "jpeg"]
     let filtered = contents.filter { url in
-        supportedExtensions.contains(url.pathExtension.lowercased())
+        supportedExtensions.contains(url.pathExtension.lowercased()) && canBeFile(url.path)
     }
 
     return filtered.sorted { url1, url2 in
@@ -189,9 +271,9 @@ func logToFile(_ message: String, logPath: String) {
     }
 }
 
-func setupInplaceMode(inputDir: String) -> String? {
-    let fileManager = FileManager.default
-
+/// Returns the backup directory path for inplace mode, or nil if it is already in use.
+/// The directory is created when the first file is moved there.
+func inplaceBackupDir(inputDir: String) -> String? {
     // Resolve relative paths (like ".") to absolute paths to get the actual directory name
     let absolutePath = (inputDir as NSString).standardizingPath
     let inputURL = URL(fileURLWithPath: absolutePath)
@@ -200,25 +282,19 @@ func setupInplaceMode(inputDir: String) -> String? {
 
     let sourceDir = parentDir.appendingPathComponent("\(dirName)-source").path
 
-    // Check if backup already exists
-    if fileManager.fileExists(atPath: sourceDir) {
+    if FileManager.default.fileExists(atPath: sourceDir) {
         print("Error: Backup directory already exists at \(sourceDir)")
         return nil
     }
-
-    // Create backup directory for processed files only
-    do {
-        try fileManager.createDirectory(atPath: sourceDir, withIntermediateDirectories: true)
-        print("Created backup directory at \(sourceDir)")
-    } catch {
-        print("Error: Failed to create backup directory: \(error.localizedDescription)")
-        return nil
-    }
-
-    // Return backup path - we'll move files individually during processing
-    // Only files that are actually processed will be backed up
-    // Skipped files, subdirectories, and other content stay in place
     return sourceDir
+}
+
+/// Removes `directory` and its parents up to and including `root`, stopping at the first non-empty one.
+func removeEmptyDirectories(from directory: String, upTo root: String) {
+    var path = directory
+    while rmdir(path) == 0 && path != root {  // rmdir never removes a directory with contents
+        path = (path as NSString).deletingLastPathComponent
+    }
 }
 
 // MARK: - Output Path Planning
@@ -284,6 +360,74 @@ func planOutputPaths(
     return sources.indices.map { (path: planned[$0] ?? preferred[$0], renamed: planned[$0] != preferred[$0]) }
 }
 
+/// Output path for a single file: <stem>_ocr.pdf next to the input.
+/// An image next to another supported file with the same stem gets <full name>_ocr.pdf (a.png_ocr.pdf),
+/// so that a.png and a.pdf do not overwrite each other's results.
+func defaultOutputPath(forFile inputPath: String) -> String {
+    let inputURL = URL(fileURLWithPath: (inputPath as NSString).standardizingPath)
+    let directory = inputURL.deletingLastPathComponent()
+    let stem = inputURL.deletingPathExtension().lastPathComponent
+
+    let hasConflict = inputURL.pathExtension.lowercased() != "pdf"
+        && discoverFiles(in: directory.path).contains {
+            $0.deletingPathExtension().lastPathComponent.lowercased() == stem.lowercased()
+                && !isSameFile($0.path, inputURL.path)
+        }
+    let name = hasConflict ? inputURL.lastPathComponent : stem
+    return directory.appendingPathComponent("\(name)_ocr.pdf").path
+}
+
+// MARK: - Page Geometry
+
+/// Placement of a source page on the output page, whose media box starts at zero and has no /Rotate.
+struct PageGeometry {
+    let mediaBox: CGRect
+    /// nil if the whole page is visible.
+    let cropBox: CGRect?
+    /// From source page coordinates to output page coordinates.
+    let transform: CGAffineTransform
+}
+
+/// `mediaBox` and `cropBox` are in source page coordinates, before rotation (clockwise, in degrees).
+func pageGeometry(mediaBox: CGRect, cropBox: CGRect, rotation: Int) -> PageGeometry {
+    let transform: CGAffineTransform
+    var size = mediaBox.size
+    switch ((rotation % 360) + 360) % 360 {
+    case 90:
+        transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: -mediaBox.minY, ty: mediaBox.maxX)
+        size = CGSize(width: size.height, height: size.width)
+    case 180:
+        transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: mediaBox.maxX, ty: mediaBox.maxY)
+    case 270:
+        transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: mediaBox.maxY, ty: -mediaBox.minX)
+        size = CGSize(width: size.height, height: size.width)
+    default:
+        transform = CGAffineTransform(a: 1, b: 0, c: 0, d: 1, tx: -mediaBox.minX, ty: -mediaBox.minY)
+    }
+
+    let visible = cropBox.intersection(mediaBox)
+    let isCropped = !visible.isEmpty && visible != mediaBox
+    return PageGeometry(
+        mediaBox: CGRect(origin: .zero, size: size),
+        cropBox: isCropped ? visible.applying(transform) : nil,
+        transform: transform
+    )
+}
+
+func beginPage(_ geometry: PageGeometry, in pdfContext: CGContext) {
+    // Boxes are passed as CFData with a CGRect inside
+    func boxData(_ box: CGRect) -> NSData {
+        var box = box
+        return NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+    }
+
+    var pageInfo: [CFString: Any] = [kCGPDFContextMediaBox: boxData(geometry.mediaBox)]
+    if let cropBox = geometry.cropBox {
+        pageInfo[kCGPDFContextCropBox] = boxData(cropBox)
+    }
+    pdfContext.beginPDFPage(pageInfo as CFDictionary)
+}
+
 /// Renders a page to a bitmap for OCR. `pageBounds` has the rotated dimensions.
 /// After an error a background thread may still be using `page` and `document`.
 func renderPageForOCR(_ page: PDFPage, of document: PDFDocument, pageBounds: CGRect) -> Result<CGImage, PageRenderError> {
@@ -333,26 +477,11 @@ func renderPageForOCR(_ page: PDFPage, of document: PDFDocument, pageBounds: CGR
 /// This preserves the original compressed streams (JBIG2, JPEG, etc.)
 /// and avoids rasterization, keeping the output file size small.
 /// Returns false on timeout: `pdfContext` is then unusable and must be abandoned.
-func drawOriginalPage(_ originalPage: CGPDFPage, of document: PDFDocument, pdfContext: CGContext, pageBounds: CGRect, pageRotation: Int) -> Bool {
+func drawOriginalPage(_ originalPage: CGPDFPage, of document: PDFDocument, pdfContext: CGContext, transform: CGAffineTransform) -> Bool {
     finishesInTime {
-        // CGContext.drawPDFPage ignores /Rotate metadata, so we apply it manually.
-        let w = pageBounds.size.width
-        let h = pageBounds.size.height
-
         pdfContext.saveGState()
-        switch pageRotation {
-        case 90:
-            pdfContext.translateBy(x: 0, y: h)
-            pdfContext.rotate(by: -CGFloat.pi / 2)
-        case 180:
-            pdfContext.translateBy(x: w, y: h)
-            pdfContext.rotate(by: -CGFloat.pi)
-        case 270:
-            pdfContext.translateBy(x: w, y: 0)
-            pdfContext.rotate(by: CGFloat.pi / 2)
-        default:
-            break
-        }
+        // CGContext.drawPDFPage ignores /Rotate and the media box origin, so we apply them manually.
+        pdfContext.concatenate(transform)
         withExtendedLifetime(document) { pdfContext.drawPDFPage(originalPage) }
         pdfContext.restoreGState()
     }
@@ -365,7 +494,9 @@ func addTextLayer(cgImage: CGImage, pdfContext: CGContext, pageBounds: CGRect, d
 
     let request = VNRecognizeTextRequest()
 
-    request.automaticallyDetectsLanguage = true
+    if #available(macOS 13.0, *) {
+        request.automaticallyDetectsLanguage = true
+    }
     request.usesLanguageCorrection = true
     request.recognitionLevel = .accurate
 
@@ -436,6 +567,10 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         return .failure(.fileLoadFailed("Unable to load PDF"))
     }
 
+    guard !inputPDF.isLocked else {
+        return .failure(.fileLoadFailed("PDF is password-protected"))
+    }
+
     if pdfHasTextLayer(pdfURL: pdfURL) {
         if redoOCR {
             if debug {
@@ -483,17 +618,10 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         }
 
         let rotation = page.rotation  // 0, 90, 180, or 270
-        let mediaBox = page.bounds(for: .mediaBox)
-
-        // For the output page, use rotated dimensions so the page appears
-        // in the orientation the user expects (after rotation is applied).
-        // PDFPage.bounds(for: .mediaBox) returns unrotated dimensions.
-        var pageBounds: CGRect
-        if rotation == 90 || rotation == 270 {
-            pageBounds = CGRect(x: 0, y: 0, width: mediaBox.height, height: mediaBox.width)
-        } else {
-            pageBounds = CGRect(x: 0, y: 0, width: mediaBox.width, height: mediaBox.height)
-        }
+        // PDFPage.bounds returns boxes before rotation; the output page has the rotated size
+        let geometry = pageGeometry(
+            mediaBox: page.bounds(for: .mediaBox), cropBox: page.bounds(for: .cropBox), rotation: rotation)
+        let pageBounds = geometry.mediaBox
 
         if debug {
             print("Processing page \(pageNumber)/\(pageCount) (rotation: \(rotation)°)...")
@@ -522,10 +650,10 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
             return .failure(.ocrProcessingFailed("Unable to copy page \(pageNumber)"))
         }
 
-        pdfContext.beginPage(mediaBox: &pageBounds)
+        beginPage(geometry, in: pdfContext)
 
         if let originalPage = originalPage {
-            guard drawOriginalPage(originalPage, of: document, pdfContext: pdfContext, pageBounds: pageBounds, pageRotation: rotation) else {
+            guard drawOriginalPage(originalPage, of: document, pdfContext: pdfContext, transform: geometry.transform) else {
                 return .failure(.ocrProcessingFailed("Copying page \(pageNumber) timed out after \(pageRenderTimeoutSeconds)s"))
             }
         } else if let cgImage = cgImage {
@@ -540,7 +668,7 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
             }
         }
 
-        pdfContext.endPage()
+        pdfContext.endPDFPage()
 
         if let reason = failureReason {
             print("Warning: Page \(pageNumber) was not recognized: \(reason)")
@@ -557,7 +685,7 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
     }
 
     do {
-        try pdfData.write(to: URL(fileURLWithPath: outputPDFPath))
+        try pdfData.write(to: URL(fileURLWithPath: outputPDFPath), options: .atomic)
         if debug {
             print("PDF saved at \(outputPDFPath)")
         }
@@ -618,7 +746,7 @@ func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = 
     }
 
     do {
-        try pdfData.write(to: URL(fileURLWithPath: outputPDFPath))
+        try pdfData.write(to: URL(fileURLWithPath: outputPDFPath), options: .atomic)
         if debug {
             print("PDF saved at \(outputPDFPath)")
         }
@@ -631,19 +759,24 @@ func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = 
     }
 }
 
-func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive: Bool, backupDir: String?, debug: Bool, redoOCR: Bool = false) -> BatchResult {
+/// Returns nil if the output directory cannot be used; nothing is processed then.
+func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive: Bool, backupDir: String?, debug: Bool, redoOCR: Bool = false) -> BatchResult? {
     var result = BatchResult()
     let fileManager = FileManager.default
     let startTime = Date()
 
     // Create output directory if needed (must exist before writing log file)
-    if !fileManager.fileExists(atPath: outputDir) {
+    var isOutputDirectory: ObjCBool = false
+    if !fileManager.fileExists(atPath: outputDir, isDirectory: &isOutputDirectory) {
         do {
             try fileManager.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
         } catch {
             print("Error: Failed to create output directory: \(error.localizedDescription)")
-            return result
+            return nil
         }
+    } else if !isOutputDirectory.boolValue {
+        print("Error: Output path is not a directory: \(outputDir)")
+        return nil
     }
 
     let logPath = "\(fileManager.currentDirectoryPath)/ocr-process.log"
@@ -748,16 +881,16 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
         var sourceFilePath = fileURL.path
         if inplace, let backup = backupDir {
             let backupFileDir = relativePath.isEmpty ? backup : "\(backup)/\(relativePath)"
-            if !fileManager.fileExists(atPath: backupFileDir) {
-                try? fileManager.createDirectory(atPath: backupFileDir, withIntermediateDirectories: true)
-            }
-            
             let backupFilePath = "\(backupFileDir)/\(fileName)"
             do {
+                let isFirst = !fileManager.fileExists(atPath: backup)
+                try fileManager.createDirectory(atPath: backupFileDir, withIntermediateDirectories: true)
+                if isFirst { print("  Created backup directory at \(backup)") }
                 try fileManager.moveItem(atPath: fileURL.path, toPath: backupFilePath)
                 sourceFilePath = backupFilePath
                 logToFile("Backed up \(fileName) for processing", logPath: logPath)
             } catch {
+                removeEmptyDirectories(from: backupFileDir, upTo: backup)
                 result.failed += 1
                 result.errors.append((fileName, "Failed to backup file: \(error.localizedDescription)"))
                 print("  Failed: Could not backup file")
@@ -826,6 +959,21 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
                 logToFile("Failed \(fileName): \(msg)", logPath: logPath)
 
             }
+
+            // Return the original from the backup. moveItem fails if something is already there.
+            if sourceFilePath != fileURL.path, let backup = backupDir {
+                do {
+                    try fileManager.moveItem(atPath: sourceFilePath, toPath: fileURL.path)
+                    removeEmptyDirectories(from: (sourceFilePath as NSString).deletingLastPathComponent, upTo: backup)
+                    print("  Original file was left in place")
+                    logToFile("Restored \(fileName) from backup", logPath: logPath)
+                } catch {
+                    let message = "Original could not be moved back and is now at \(sourceFilePath): \(error.localizedDescription)"
+                    result.errors.append((fileName, message))
+                    print("  Warning: \(message)")
+                    logToFile("Warning: \(fileName): \(message)", logPath: logPath)
+                }
+            }
         }
 
         print("")  // Blank line between files
@@ -869,33 +1017,27 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
 
 // MARK: - Main Entry Point
 
-if CommandLine.arguments.count < 2 {
-    print("Usage:")
-    print("  Single file:  macocrpdf <input_file> [<output_pdf>] [--debug] [--redo-ocr]")
-    print("  Directory:    macocrpdf <input_dir> [<output_dir>] [--inplace] [--recursive | -r] [--debug] [--redo-ocr]")
-    print("")
-    print("Single file mode:")
-    print("  Supports image files (PNG, JPG, etc.) and PDF files")
-    print("  If output_pdf is omitted, saves as <input_stem>_ocr.pdf in the same directory")
-    print("  PDF files with existing text layers will be skipped")
-    print("")
-    print("Directory mode:")
-    print("  Default:       Creates <input_dir>-ocr/ with processed files")
-    print("  Custom output: Uses specified output directory")
-    print("  --inplace:     Moves originals to <input_dir>-source/, replaces with OCR versions")
-    print("  --recursive:   Process files in subdirectories")
-    print("  -r:            Alias for --recursive")
-    print("  --redo-ocr:    Redo OCR for PDFs that already have a text layer (preserves original quality)")
+let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.isEmpty {
+    printUsage()
     exit(1)
 }
 
-let fileManager = FileManager.default
-let inputPath = CommandLine.arguments[1]
-let debugMode = CommandLine.arguments.contains("--debug")
-let inplaceMode = CommandLine.arguments.contains("--inplace")
-let recursiveMode = CommandLine.arguments.contains("--recursive") || CommandLine.arguments.contains("-r")
-let redoOCRMode = CommandLine.arguments.contains("--redo-ocr")
+let options: Options
+do {
+    options = try parseArguments(arguments)
+} catch {
+    print("Error: \((error as? UsageError)?.message ?? error.localizedDescription)")
+    print("Run 'macocrpdf --help' for usage")
+    exit(1)
+}
 
+guard let inputPath = options.input else {  // Only --help comes without input
+    printUsage()
+    exit(0)
+}
+
+let fileManager = FileManager.default
 var isDirectory: ObjCBool = false
 guard fileManager.fileExists(atPath: inputPath, isDirectory: &isDirectory) else {
     print("Error: '\(inputPath)' does not exist")
@@ -904,33 +1046,27 @@ guard fileManager.fileExists(atPath: inputPath, isDirectory: &isDirectory) else 
 
 if isDirectory.boolValue {
     // Directory mode
-    var outputDir: String
+    let outputDir: String
+    var backupDir: String?
 
-    if inplaceMode {
-        // Check if user specified both output directory and --inplace (mutually exclusive)
-        if CommandLine.arguments.count >= 3 && !CommandLine.arguments[2].hasPrefix("-") {
+    if options.inplace {
+        guard options.output == nil else {
             print("Error: Cannot use custom output directory with --inplace flag")
             print("--inplace processes files in the original directory")
             print("Remove either the output directory or the --inplace flag")
             exit(1)
         }
 
-        // Setup inplace mode: create backup directory
-        guard let backupDir = setupInplaceMode(inputDir: inputPath) else {
-            exit(1)
-        }
-
         // Process in place: files stay in original directory
         // Only files that are processed get moved to backup first
         // Skipped files and subdirectories remain untouched
-        let batchResult = processBatch(inputDir: inputPath, outputDir: inputPath, inplace: true, recursive: recursiveMode, backupDir: backupDir, debug: debugMode, redoOCR: redoOCRMode)
-        if batchResult.failed > 0 { exit(2) }
+        backupDir = inplaceBackupDir(inputDir: inputPath)
+        guard backupDir != nil else { exit(1) }
+        outputDir = inputPath
 
     } else {
-        // Check if second argument is provided and is not a flag
-        if CommandLine.arguments.count >= 3 && !CommandLine.arguments[2].hasPrefix("-") {
-            // Custom output directory
-            outputDir = CommandLine.arguments[2]
+        if let customOutput = options.output {
+            outputDir = customOutput
         } else {
             // Default: add -ocr suffix to input directory name
             // Resolve relative paths (like ".") to get actual directory name
@@ -946,25 +1082,25 @@ if isDirectory.boolValue {
             print("Use --inplace to replace files in the original directory (originals are backed up)")
             exit(1)
         }
-
-        let batchResult = processBatch(inputDir: inputPath, outputDir: outputDir, inplace: false, recursive: recursiveMode, backupDir: nil, debug: debugMode, redoOCR: redoOCRMode)
-        if batchResult.failed > 0 { exit(2) }
     }
+
+    guard let batchResult = processBatch(inputDir: inputPath, outputDir: outputDir, inplace: options.inplace, recursive: options.recursive, backupDir: backupDir, debug: options.debug, redoOCR: options.redoOCR) else {
+        exit(1)
+    }
+    if batchResult.failed > 0 { exit(2) }
 
 } else {
     // Single file mode
-    let nonFlagArgs = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
-
-    let outputPDFPath: String
-    if nonFlagArgs.count >= 2 {
-        outputPDFPath = nonFlagArgs[nonFlagArgs.index(after: nonFlagArgs.startIndex)]
-    } else {
-        // Derive output path: same directory, stem + "_ocr" + ".pdf"
-        let inputURL = URL(fileURLWithPath: (inputPath as NSString).standardizingPath)
-        let stem = inputURL.deletingPathExtension().lastPathComponent
-        outputPDFPath = inputURL.deletingLastPathComponent()
-            .appendingPathComponent("\(stem)_ocr.pdf").path
+    if options.recursive {
+        print("Error: --recursive works only with a directory")
+        exit(1)
     }
+    if options.inplace {
+        print("Error: --inplace is not supported for a single file")
+        exit(1)
+    }
+
+    let outputPDFPath = options.output ?? defaultOutputPath(forFile: inputPath)
     if isSameFile(inputPath, outputPDFPath) {
         print("Error: Output file is the same as the input file")
         print("Specify a different output path to keep the original")
@@ -975,9 +1111,9 @@ if isDirectory.boolValue {
 
     let result: Result<OCROutput, OCRError>
     if fileExtension == "pdf" {
-        result = processPDF(from: inputPath, outputPDFPath: outputPDFPath, debug: debugMode, redoOCR: redoOCRMode)
+        result = processPDF(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug, redoOCR: options.redoOCR)
     } else {
-        result = recognizeText(from: inputPath, outputPDFPath: outputPDFPath, debug: debugMode)
+        result = recognizeText(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug)
     }
 
     // Handle result for single file mode

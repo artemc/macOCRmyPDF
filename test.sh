@@ -91,6 +91,11 @@ assert_file_not_exists() {
     fi
 }
 
+assert_not_exists() {
+    [ ! -e "$1" ]
+    assert_success "Does not exist: $1"
+}
+
 assert_contains() {
     if grep -q "$2" "$1"; then
         echo -e "${GREEN}✓ PASS${NC}: File contains '$2'"
@@ -290,11 +295,8 @@ test_mixed_file_types() {
     cp in.png "$TEST_DIR/mixed/image.png"
     cp in.png "$TEST_DIR/mixed/photo.jpg"
 
-    # Create a PDF without text layer by processing an image first
+    # Create a PDF with a text layer (will be skipped)
     ./macocrpdf in.png "$TEST_DIR/mixed/scan.pdf" > /dev/null 2>&1
-
-    # Copy to input dir (will be skipped as it has text layer)
-    cp "$TEST_DIR/mixed/scan.pdf" "$TEST_DIR/mixed/"
 
     # Create README (should be ignored)
     echo "test" > "$TEST_DIR/mixed/README.md"
@@ -544,7 +546,8 @@ test_output_same_as_input() {
     assert_success "Original a.pdf is unchanged"
 }
 
-# Create a PDF without a text layer. Each page is "<width> <height> <rotation> <ink|blank>"
+# Create a PDF. Each page is "<width> <height> <rotation> <ink|blank|text> [<x> <y> [<crop box>]]":
+# <x> <y> is the media box origin, <crop box> is "<x0> <y0> <x1> <y1>". Only "text" pages have a text layer.
 make_test_pdf() {
     python3 - "$@" <<'PY'
 import sys
@@ -553,11 +556,15 @@ pages = [spec.split() for spec in sys.argv[2:]]
 kids = " ".join("%d 0 R" % (3 + 2 * i) for i in range(len(pages)))
 objects = ["<< /Type /Catalog /Pages 2 0 R >>",
            "<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(pages))]
-for i, (w, h, rotation, kind) in enumerate(pages):
+for i, (w, h, rotation, kind, *boxes) in enumerate(pages):
     w, h = int(w), int(h)
-    ink = "%d %d %d %d re f" % (w // 4, h // 4, w // 2, h // 2) if kind == "ink" else ""
-    objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Rotate %s "
-                   "/Resources << >> /Contents %d 0 R >>" % (w, h, rotation, 4 + 2 * i))
+    x, y = map(int, boxes[:2] or (0, 0))
+    crop = "/CropBox [%s] " % " ".join(boxes[2:]) if boxes[2:] else ""
+    ink = {"ink": "%d %d %d %d re f" % (x + w // 4, y + h // 4, w // 2, h // 2),
+           "text": "BT /F1 24 Tf %d %d Td (Hello world) Tj ET" % (x + 20, y + 20)}.get(kind, "")
+    objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [%d %d %d %d] %s/Rotate %s "
+                   "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> "
+                   "/Contents %d 0 R >>" % (x, y, x + w, y + h, crop, rotation, 4 + 2 * i))
     objects.append("<< /Length %d >>\nstream\n%s\nendstream" % (len(ink), ink))
 
 data, offsets = "%PDF-1.4\n", []
@@ -572,7 +579,14 @@ open(sys.argv[1], "wb").write(data.encode("ascii"))
 PY
 }
 
-# Print one line per page: size as displayed (rotation applied) and whether anything is drawn on it
+# Make a PDF from make_test_pdf ask for a password: no password matches these keys
+lock_pdf() {
+    local key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    sed "s|/Root 1 0 R|/Root 1 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <$key> /U <$key> /P -4 >> /ID [<00> <00>]|" "$1" > "$2"
+}
+
+# Print one line per page: size as displayed (rotation applied), whether anything is drawn on it,
+# and the crop box (x,y,width,height) if it differs from the media box
 describe_pdf() {
     if [ ! -x "$TEST_DIR/describe-pdf" ]; then
         cat > "$TEST_DIR/describe-pdf.swift" <<'SWIFT'
@@ -599,7 +613,9 @@ for number in 1...max(document.numberOfPages, 1) {
     let swapped = page.rotationAngle % 180 != 0
     let width = Int((swapped ? box.height : box.width).rounded())
     let height = Int((swapped ? box.width : box.height).rounded())
-    print("\(width)x\(height) \(hasInk ? "ink" : "blank")")
+    let crop = page.getBoxRect(.cropBox)
+    let cropText = [crop.minX, crop.minY, crop.width, crop.height].map { String(Int($0.rounded())) }.joined(separator: ",")
+    print("\(width)x\(height) \(hasInk ? "ink" : "blank")\(crop == box ? "" : " crop \(cropText)")")
 }
 SWIFT
         swiftc "$TEST_DIR/describe-pdf.swift" -o "$TEST_DIR/describe-pdf" || return 1
@@ -659,6 +675,194 @@ test_unrenderable_page() {
     assert_file_not_exists "$TEST_DIR/huge-out.pdf"
 }
 
+# Test 21: Arguments. A PDF with a text layer is skipped, so there is no OCR here
+test_arguments() {
+    echo -e "\n${BLUE}=== Test 21: Arguments ===${NC}"
+
+    local dir="$TEST_DIR/args"
+    mkdir -p "$dir"
+    make_test_pdf "$dir/-text.pdf" "300 400 0 text"
+
+    local flag
+    for flag in --help -h; do
+        OUTPUT=$(./macocrpdf "$flag" 2>&1)
+        assert_success "Exit code 0 for $flag"
+        echo "$OUTPUT" | grep -q "Single file:"
+        assert_success "Usage is shown for $flag"
+    done
+
+    ./macocrpdf > /dev/null 2>&1
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 without arguments"
+
+    OUTPUT=$(./macocrpdf "$dir" --recursiv 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for an unknown option"
+    echo "$OUTPUT" | grep -q -- "Unknown option '--recursiv'"
+    assert_success "Unknown option is named"
+
+    OUTPUT=$(./macocrpdf "$dir" "$TEST_DIR/args-out" extra 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for an extra argument"
+    echo "$OUTPUT" | grep -q "Unexpected argument 'extra'"
+    assert_success "Extra argument is named"
+
+    OUTPUT=$(./macocrpdf --inplace "$dir" --debug "$TEST_DIR/args-out" 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for --inplace with an output directory in any order"
+    echo "$OUTPUT" | grep -q "Cannot use custom output directory with --inplace"
+    assert_success "Conflict is explained"
+
+    # Nothing was processed so far
+    assert_not_exists "$TEST_DIR/args-out"
+    assert_not_exists "$TEST_DIR/args-ocr"
+
+    ./macocrpdf --debug "$dir" --recursive "$TEST_DIR/args-out" > /dev/null 2>&1
+    assert_success "Options before and between paths are accepted"
+    assert_dir_exists "$TEST_DIR/args-out"
+    assert_not_exists "$TEST_DIR/args-ocr"
+
+    OUTPUT=$(cd "$dir" && ../../macocrpdf -- -text.pdf 2>&1)
+    assert_success "File name starting with a dash is accepted after --"
+    echo "$OUTPUT" | grep -q "already has a text layer"
+    assert_success "The file after -- is read"
+
+    for flag in --recursive --inplace; do
+        OUTPUT=$(./macocrpdf "$dir/-text.pdf" "$flag" 2>&1)
+        [ $? -eq 1 ]
+        assert_success "Exit code 1 for a single file with $flag"
+        echo "$OUTPUT" | grep -q -- "Error: $flag"
+        assert_success "Error names $flag"
+    done
+}
+
+# Test 22: Inplace mode returns the original if processing fails
+test_inplace_failure() {
+    echo -e "\n${BLUE}=== Test 22: Inplace Mode - Originals Return After a Failure ===${NC}"
+
+    local dir="$TEST_DIR/inplace-fail"
+    mkdir -p "$dir/sub"
+    echo "not a pdf" > "$dir/bad.pdf"
+    echo "not an image" > "$dir/sub/bad.png"
+    make_test_pdf "$TEST_DIR/unlocked.pdf" "300 400 0 ink"
+    lock_pdf "$TEST_DIR/unlocked.pdf" "$dir/locked.pdf"
+    cp -R "$dir" "$TEST_DIR/inplace-fail-copy"
+
+    OUTPUT=$(./macocrpdf "$dir" --inplace -r 2>&1)
+    [ $? -eq 2 ]
+    assert_success "Exit code 2 when files fail"
+    echo "$OUTPUT" | grep -q "locked.pdf: .*password-protected"
+    assert_success "Password-protected PDF is reported"
+    diff -r "$TEST_DIR/inplace-fail-copy" "$dir"
+    assert_success "All originals are back, nothing is added"
+    assert_not_exists "$dir-source"
+
+    # A file that cannot be moved stays where it is
+    rm -rf "$dir/sub" "$dir/locked.pdf"
+    chmod 555 "$dir"
+    ./macocrpdf "$dir" --inplace > /dev/null 2>&1
+    [ $? -eq 2 ]
+    assert_success "Exit code 2 when a file cannot be moved"
+    chmod 755 "$dir"
+    assert_file_exists "$dir/bad.pdf"
+    assert_not_exists "$dir-source"
+}
+
+# Test 23: Inplace mode creates the backup directory only for moved files
+test_inplace_no_empty_backup() {
+    echo -e "\n${BLUE}=== Test 23: Inplace Mode - No Empty Backup ===${NC}"
+
+    # "folder.pdf" is a directory, not a file to process
+    mkdir -p "$TEST_DIR/nothing/folder.pdf"
+    ./macocrpdf "$TEST_DIR/nothing" --inplace 2>&1 | grep -q "No supported files found"
+    assert_success "Directory named like a PDF is not taken for a file"
+    assert_dir_exists "$TEST_DIR/nothing/folder.pdf"
+    assert_not_exists "$TEST_DIR/nothing-source"
+
+    make_test_pdf "$TEST_DIR/nothing/text.pdf" "300 400 0 text"
+    ./macocrpdf "$TEST_DIR/nothing" --inplace 2>&1 | grep -q "Skipped: *1 "
+    assert_success "Second run is not blocked by the first one"
+    assert_not_exists "$TEST_DIR/nothing-source"
+
+    mkdir "$TEST_DIR/nothing-source"
+    OUTPUT=$(./macocrpdf "$TEST_DIR/nothing" --inplace 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 when the backup directory already exists"
+    echo "$OUTPUT" | grep -q "Backup directory already exists"
+    assert_success "Existing backup directory is reported"
+    assert_dir_exists "$TEST_DIR/nothing-source"
+}
+
+# Test 24: Unusable output directory
+test_unusable_output_directory() {
+    echo -e "\n${BLUE}=== Test 24: Unusable Output Directory ===${NC}"
+
+    mkdir -p "$TEST_DIR/no-output"
+    make_test_pdf "$TEST_DIR/no-output/text.pdf" "300 400 0 text"
+    echo "file" > "$TEST_DIR/plain-file"
+
+    local out
+    for out in "$TEST_DIR/plain-file" "$TEST_DIR/plain-file/out"; do
+        ./macocrpdf "$TEST_DIR/no-output" "$out" > /dev/null 2>&1
+        [ $? -eq 1 ]
+        assert_success "Exit code 1 for output directory $out"
+    done
+}
+
+# Test 25: Default output name of a single file
+test_single_file_default_name() {
+    echo -e "\n${BLUE}=== Test 25: Single File - Default Output Name ===${NC}"
+
+    local dir="$TEST_DIR/single-names"
+    mkdir -p "$dir"
+    make_test_pdf "$dir/a.pdf" "300 400 0 blank"
+    cp in.png "$dir/A.png"
+    cp in.png "$dir/b.png"
+
+    local file
+    for file in a.pdf A.png A.png b.png; do
+        ./macocrpdf "$dir/$file" > /dev/null 2>&1
+        assert_success "$file is processed"
+    done
+
+    [ "$(ls "$dir" | LC_ALL=C sort | tr '\n' ' ')" = "A.png A.png_ocr.pdf a.pdf a_ocr.pdf b.png b_ocr.pdf " ]
+    assert_success "Results do not overwrite each other, a repeated run reuses its name"
+}
+
+# Test 26: Password-protected PDF
+test_locked_pdf() {
+    echo -e "\n${BLUE}=== Test 26: Password-protected PDF ===${NC}"
+
+    make_test_pdf "$TEST_DIR/open.pdf" "300 400 0 text"
+    lock_pdf "$TEST_DIR/open.pdf" "$TEST_DIR/locked.pdf"
+
+    OUTPUT=$(./macocrpdf "$TEST_DIR/locked.pdf" "$TEST_DIR/locked-out.pdf" 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for a password-protected PDF"
+    echo "$OUTPUT" | grep -q "password-protected"
+    assert_success "The reason is named"
+    assert_file_not_exists "$TEST_DIR/locked-out.pdf"
+}
+
+# Test 27: Media box origin and crop box
+test_page_boxes() {
+    echo -e "\n${BLUE}=== Test 27: Media Box Origin and Crop Box ===${NC}"
+
+    # Content of a page with a lost origin would be drawn outside the page.
+    # The crop box cuts 10 from the left, 20 from the bottom, 30 from the right, 40 from the top
+    local origin="1000 -2000" crop="1010 -1980 1270 -1640"
+    make_test_pdf "$TEST_DIR/boxes.pdf" "300 400 0 ink $origin" \
+        "300 400 0 ink $origin $crop" "300 400 90 ink $origin $crop" \
+        "300 400 180 ink $origin $crop" "300 400 270 ink $origin $crop"
+
+    ./macocrpdf "$TEST_DIR/boxes.pdf" "$TEST_DIR/boxes-out.pdf" > /dev/null 2>&1
+    assert_success "PDF with page boxes is processed"
+
+    EXPECTED=$(printf '300x400 ink\n300x400 ink crop 10,20,260,340\n400x300 ink crop 20,30,340,260\n300x400 ink crop 30,40,260,340\n400x300 ink crop 40,10,340,260')
+    [ "$(describe_pdf "$TEST_DIR/boxes-out.pdf")" = "$EXPECTED" ]
+    assert_success "Content is in place and margins stay cropped for every rotation"
+}
+
 # Run all tests
 main() {
     echo -e "${BLUE}╔════════════════════════════════════════════╗${NC}"
@@ -687,6 +891,13 @@ main() {
     test_output_same_as_input
     test_multipage_pdf
     test_unrenderable_page
+    test_arguments
+    test_inplace_failure
+    test_inplace_no_empty_backup
+    test_unusable_output_directory
+    test_single_file_default_name
+    test_locked_pdf
+    test_page_boxes
 
     # Summary
     echo -e "\n${BLUE}╔════════════════════════════════════════════╗${NC}"
