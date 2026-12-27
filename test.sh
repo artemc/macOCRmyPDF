@@ -727,13 +727,11 @@ test_arguments() {
     echo "$OUTPUT" | grep -q "already has a text layer"
     assert_success "The file after -- is read"
 
-    for flag in --recursive --inplace; do
-        OUTPUT=$(./macocrpdf "$dir/-text.pdf" "$flag" 2>&1)
-        [ $? -eq 1 ]
-        assert_success "Exit code 1 for a single file with $flag"
-        echo "$OUTPUT" | grep -q -- "Error: $flag"
-        assert_success "Error names $flag"
-    done
+    OUTPUT=$(./macocrpdf "$dir/-text.pdf" --recursive 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for a single file with --recursive"
+    echo "$OUTPUT" | grep -q -- "Error: --recursive"
+    assert_success "Error names --recursive"
 }
 
 # Test 22: Inplace mode returns the original if processing fails
@@ -863,6 +861,99 @@ test_page_boxes() {
     assert_success "Content is in place and margins stay cropped for every rotation"
 }
 
+# Test 28: Inplace mode for one PDF. The samples have no text; only the three successful runs do OCR
+test_single_file_inplace() {
+    echo -e "\n${BLUE}=== Test 28: Single File - Inplace Mode ===${NC}"
+
+    local dir="$TEST_DIR/single-inplace" sample="$TEST_DIR/sample.pdf" text="$TEST_DIR/text.pdf"
+    mkdir -p "$dir"
+    make_test_pdf "$sample" "300 400 0 ink" "320 420 0 blank"
+    make_test_pdf "$text" "300 400 0 text"
+
+    # Success
+    cp "$sample" "$dir/scan.pdf"
+    chmod 640 "$dir/scan.pdf"
+    OUTPUT=$(./macocrpdf "$dir/scan.pdf" --inplace 2>&1)
+    assert_success "PDF is replaced"
+    echo "$OUTPUT" | grep -q "Saved to .*/scan.pdf, original kept as .*/scan.pdf.bak"
+    assert_success "Message names the result and the backup"
+    cmp "$sample" "$dir/scan.pdf.bak"
+    assert_success "Backup is the original"
+    [ "$(describe_pdf "$dir/scan.pdf")" = "$(printf '300x400 ink\n320x420 blank')" ]
+    assert_success "Result has all pages"
+    ! cmp -s "$sample" "$dir/scan.pdf"
+    assert_success "Result is not the original"
+    [ "$(ls -l "$dir/scan.pdf" | cut -c1-10)" = "-rw-r-----" ]
+    assert_success "Permissions are kept"
+    [ "$(ls -A "$dir" | LC_ALL=C sort | tr '\n' ' ')" = "scan.pdf scan.pdf.bak " ]
+    assert_success "No other files are left"
+
+    # Symlink: its target is replaced
+    mkdir "$dir/target"
+    cp "$sample" "$dir/target/real.pdf"
+    ln -s target/real.pdf "$dir/link.pdf"
+    ./macocrpdf --inplace "$dir/link.pdf" > /dev/null 2>&1
+    assert_success "PDF behind a symlink is replaced"
+    [ "$(readlink "$dir/link.pdf")" = "target/real.pdf" ]
+    assert_success "Symlink is still a symlink"
+    cmp "$sample" "$dir/target/real.pdf.bak"
+    assert_success "Backup is next to the target"
+    assert_not_exists "$dir/link.pdf.bak"
+
+    # Text layer: skipped unless --redo-ocr is given
+    mkdir "$dir/text"
+    cp "$text" "$dir/text/text.pdf"
+    OUTPUT=$(./macocrpdf "$dir/text/text.pdf" --inplace 2>&1)
+    assert_success "Exit code 0 for a PDF with a text layer"
+    echo "$OUTPUT" | grep -q "already has a text layer"
+    assert_success "Skip is reported"
+    cmp "$text" "$dir/text/text.pdf"
+    assert_success "Skipped PDF is unchanged"
+    [ "$(ls -A "$dir/text")" = "text.pdf" ]
+    assert_success "Nothing is created for a skipped PDF"
+    ./macocrpdf "$dir/text/text.pdf" --inplace --redo-ocr > /dev/null 2>&1
+    assert_success "PDF with a text layer is replaced with --redo-ocr"
+    cmp "$text" "$dir/text/text.pdf.bak"
+    assert_success "Its original is in the backup"
+
+    # Everything below must fail and change nothing
+    local bad="$TEST_DIR/single-inplace-bad"
+    mkdir "$bad"
+    cp "$sample" "$bad/taken.pdf"
+    echo "old backup" > "$bad/taken.pdf.bak"
+    cp "$sample" "$bad/broken-link.pdf"
+    ln -s missing "$bad/broken-link.pdf.bak"
+    echo "not a pdf" > "$bad/corrupt.pdf"
+    cp in.png "$bad/image.png"
+    ls -lA "$bad" > "$TEST_DIR/bad-before.txt"
+
+    local file expected
+    while read -r file expected; do
+        OUTPUT=$(./macocrpdf "$bad/$file" --inplace 2>&1)
+        [ $? -eq 1 ]
+        assert_success "Exit code 1 for $file"
+        echo "$OUTPUT" | grep -q "$expected"
+        assert_success "Error for $file: $expected"
+    done <<'CASES'
+taken.pdf Backup already exists
+broken-link.pdf Backup already exists
+corrupt.pdf Unable to load
+image.png works only with PDF files
+CASES
+
+    OUTPUT=$(./macocrpdf "$bad/corrupt.pdf" "$bad/out.pdf" --inplace 2>&1)
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 for --inplace with an output file"
+    echo "$OUTPUT" | grep -q "Cannot use custom output file with --inplace"
+    assert_success "Conflict is explained"
+
+    ls -lA "$bad" | diff "$TEST_DIR/bad-before.txt" -
+    assert_success "No files are added, removed or replaced after errors"
+    cmp "$sample" "$bad/taken.pdf" && [ "$(cat "$bad/taken.pdf.bak")" = "old backup" ] \
+        && cmp "$sample" "$bad/broken-link.pdf" && [ "$(cat "$bad/corrupt.pdf")" = "not a pdf" ] && cmp in.png "$bad/image.png"
+    assert_success "Contents are unchanged after errors"
+}
+
 # Run all tests
 main() {
     echo -e "${BLUE}╔════════════════════════════════════════════╗${NC}"
@@ -898,6 +989,7 @@ main() {
     test_single_file_default_name
     test_locked_pdf
     test_page_boxes
+    test_single_file_inplace
 
     # Summary
     echo -e "\n${BLUE}╔════════════════════════════════════════════╗${NC}"

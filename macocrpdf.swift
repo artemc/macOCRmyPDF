@@ -110,6 +110,7 @@ func parseArguments(_ arguments: [String]) throws -> Options {
 func printUsage() {
     print("Usage:")
     print("  Single file:  macocrpdf <input_file> [<output_pdf>] [--debug] [--redo-ocr]")
+    print("  Replace PDF:  macocrpdf <input_pdf> --inplace [--debug] [--redo-ocr]")
     print("  Directory:    macocrpdf <input_dir> [<output_dir>] [--inplace] [--recursive | -r] [--debug] [--redo-ocr]")
     print("")
     print("Single file mode:")
@@ -117,6 +118,7 @@ func printUsage() {
     print("  If output_pdf is omitted, saves as <input_stem>_ocr.pdf in the same directory")
     print("  (<input_file>_ocr.pdf for an image next to another supported file with the same stem)")
     print("  PDF files with existing text layers will be skipped")
+    print("  --inplace:     Replaces the PDF with its OCR version, keeps the original as <input_pdf>.bak")
     print("")
     print("Directory mode:")
     print("  Default:       Creates <input_dir>-ocr/ with processed files")
@@ -1015,6 +1017,52 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
     return result
 }
 
+// MARK: - Single File Inplace Mode
+
+/// Replaces a PDF with its OCR version and keeps the original at `backupPath`.
+/// `pdfPath` must not be a symlink. On failure the original stays in its place.
+func processPDFInplace(at pdfPath: String, backupPath: String, debug: Bool, redoOCR: Bool) -> Result<OCROutput, OCRError> {
+    let fileManager = FileManager.default
+
+    var info = stat()
+    if lstat(backupPath, &info) == 0 {  // Unlike fileExists, also finds a broken symlink
+        // A repeated run on a finished file is a skip, not an error
+        if !redoOCR && pdfHasTextLayer(pdfURL: URL(fileURLWithPath: pdfPath)) { return .failure(.textLayerExists) }
+        return .failure(.outputWriteFailed("Backup already exists at \(backupPath)"))
+    }
+
+    let directory = (pdfPath as NSString).deletingLastPathComponent
+    let temporaryPath = "\(directory)/.macocrpdf-\(UUID().uuidString).pdf"
+    defer { try? fileManager.removeItem(atPath: temporaryPath) }
+
+    let result = processPDF(from: pdfPath, outputPDFPath: temporaryPath, debug: debug, redoOCR: redoOCR)
+    guard case .success = result else { return result }
+
+    do {
+        if let permissions = try fileManager.attributesOfItem(atPath: pdfPath)[.posixPermissions] {
+            try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: temporaryPath)
+        }
+        // moveItem fails if something is already at the destination
+        try fileManager.moveItem(atPath: pdfPath, toPath: backupPath)
+    } catch {
+        return .failure(.outputWriteFailed(error.localizedDescription))
+    }
+
+    do {
+        try fileManager.moveItem(atPath: temporaryPath, toPath: pdfPath)
+    } catch {
+        let reason = error.localizedDescription
+        do {
+            try fileManager.moveItem(atPath: backupPath, toPath: pdfPath)
+        } catch {
+            return .failure(.outputWriteFailed(
+                "\(reason) Original could not be moved back and is now at \(backupPath): \(error.localizedDescription)"))
+        }
+        return .failure(.outputWriteFailed(reason))
+    }
+    return result
+}
+
 // MARK: - Main Entry Point
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -1095,31 +1143,46 @@ if isDirectory.boolValue {
         print("Error: --recursive works only with a directory")
         exit(1)
     }
-    if options.inplace {
-        print("Error: --inplace is not supported for a single file")
-        exit(1)
-    }
-
-    let outputPDFPath = options.output ?? defaultOutputPath(forFile: inputPath)
-    if isSameFile(inputPath, outputPDFPath) {
-        print("Error: Output file is the same as the input file")
-        print("Specify a different output path to keep the original")
-        exit(1)
-    }
-
-    let fileExtension = (inputPath as NSString).pathExtension.lowercased()
 
     let result: Result<OCROutput, OCRError>
-    if fileExtension == "pdf" {
-        result = processPDF(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug, redoOCR: options.redoOCR)
+    let savedMessage: String
+    if options.inplace {
+        guard options.output == nil else {
+            print("Error: Cannot use custom output file with --inplace flag")
+            print("--inplace replaces the original file")
+            print("Remove either the output file or the --inplace flag")
+            exit(1)
+        }
+        // For a symlink, replace the file it points to
+        let pdfPath = URL(fileURLWithPath: inputPath).resolvingSymlinksInPath().path
+        guard (pdfPath as NSString).pathExtension.lowercased() == "pdf" else {
+            print("Error: --inplace for a single file works only with PDF files")
+            exit(1)
+        }
+
+        let backupPath = pdfPath + ".bak"
+        result = processPDFInplace(at: pdfPath, backupPath: backupPath, debug: options.debug, redoOCR: options.redoOCR)
+        savedMessage = "Saved to \(pdfPath), original kept as \(backupPath)"
     } else {
-        result = recognizeText(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug)
+        let outputPDFPath = options.output ?? defaultOutputPath(forFile: inputPath)
+        if isSameFile(inputPath, outputPDFPath) {
+            print("Error: Output file is the same as the input file")
+            print("Specify a different output path to keep the original")
+            exit(1)
+        }
+
+        if (inputPath as NSString).pathExtension.lowercased() == "pdf" {
+            result = processPDF(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug, redoOCR: options.redoOCR)
+        } else {
+            result = recognizeText(from: inputPath, outputPDFPath: outputPDFPath, debug: options.debug)
+        }
+        savedMessage = "Saved to \(outputPDFPath)"
     }
 
     // Handle result for single file mode
     switch result {
     case .success(let output):
-        print("Processing complete! Saved to \(outputPDFPath)")
+        print("Processing complete! \(savedMessage)")
         if !output.unrecognizedPages.isEmpty {
             print("Warning: Page(s) \(output.unrecognizedPageNumbers) copied without recognized text")
         }
