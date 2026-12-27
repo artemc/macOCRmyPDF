@@ -379,6 +379,432 @@ func defaultOutputPath(forFile inputPath: String) -> String {
     return directory.appendingPathComponent("\(name)_ocr.pdf").path
 }
 
+// MARK: - Invisible Text Removal
+// Depends only on Foundation. Reads PDF files as Quartz writes them (a plain xref table, one content
+// stream per page), not PDF in general: anything unexpected is an error.
+
+struct PDFSyntaxError: Error {
+    let reason: String
+}
+
+/// Tokens of PDF objects and content streams.
+struct PDFLexer {
+    enum Kind { case number, word, name, string, arrayStart, arrayEnd, dictionaryStart, dictionaryEnd }
+    typealias Token = (kind: Kind, range: Range<Int>)
+
+    let bytes: [UInt8]
+    var position: Int
+
+    init(_ bytes: [UInt8], at position: Int = 0) {
+        self.bytes = bytes
+        self.position = position
+    }
+
+    static func isWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (0x09...0x0D).contains(byte) && byte != 0x0B || byte == 0
+    }
+
+    static func isRegular(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "("), UInt8(ascii: ")"), UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "["), UInt8(ascii: "]"),
+            UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: "/"), UInt8(ascii: "%"):
+            return false
+        default:
+            return !isWhitespace(byte)
+        }
+    }
+
+    /// One character per byte, so different names never become equal.
+    func text(_ range: Range<Int>) -> String {
+        var text = String.UnicodeScalarView()
+        for byte in bytes[range] { text.append(Unicode.Scalar(byte)) }
+        return String(text)
+    }
+
+    /// Returns nil at the end of the data.
+    mutating func next() throws -> Token? {
+        while position < bytes.count {
+            if bytes[position] == UInt8(ascii: "%") {
+                while position < bytes.count, bytes[position] != 0x0A, bytes[position] != 0x0D { position += 1 }
+            } else if PDFLexer.isWhitespace(bytes[position]) {
+                position += 1
+            } else {
+                break
+            }
+        }
+        guard position < bytes.count else { return nil }
+
+        let start = position
+        let first = bytes[start]
+        let isDoubled = start + 1 < bytes.count && bytes[start + 1] == first
+        let kind: Kind
+        position += 1
+        switch first {
+        case UInt8(ascii: "("):
+            kind = .string
+            var depth = 1
+            while depth > 0 {
+                guard position < bytes.count else { throw PDFSyntaxError(reason: "unterminated string") }
+                switch bytes[position] {
+                case UInt8(ascii: "\\"): position += 1  // Skips the escaped byte
+                case UInt8(ascii: "("): depth += 1
+                case UInt8(ascii: ")"): depth -= 1
+                default: break
+                }
+                position += 1
+            }
+        case UInt8(ascii: "<") where !isDoubled:
+            kind = .string
+            guard let end = bytes[position...].firstIndex(of: UInt8(ascii: ">")) else {
+                throw PDFSyntaxError(reason: "unterminated hexadecimal string")
+            }
+            position = end + 1
+        case UInt8(ascii: "<"):
+            kind = .dictionaryStart
+            position += 1
+        case UInt8(ascii: ">") where isDoubled:
+            kind = .dictionaryEnd
+            position += 1
+        case UInt8(ascii: "["): kind = .arrayStart
+        case UInt8(ascii: "]"): kind = .arrayEnd
+        case UInt8(ascii: ")"), UInt8(ascii: ">"), UInt8(ascii: "{"), UInt8(ascii: "}"):
+            throw PDFSyntaxError(reason: "unexpected character at byte \(start)")
+        default:
+            kind = first == UInt8(ascii: "/") ? .name : "+-.0123456789".utf8.contains(first) ? .number : .word
+            while position < bytes.count, PDFLexer.isRegular(bytes[position]) { position += 1 }
+        }
+        return (kind, start..<position)
+    }
+
+    /// Call after the ID operator: moves behind the EI that ends an inline image.
+    mutating func skipInlineImageData() throws {
+        // EI may also occur inside the data; only the real one is followed by readable text
+        func isEnd(_ index: Int) -> Bool {
+            PDFLexer.isWhitespace(bytes[index]) && bytes[index + 1] == UInt8(ascii: "E") && bytes[index + 2] == UInt8(ascii: "I")
+                && (index + 3 == bytes.count || PDFLexer.isWhitespace(bytes[index + 3]))
+                && bytes[(index + 3)...].prefix(20).allSatisfy { (0x20...0x7E).contains($0) || PDFLexer.isWhitespace($0) }
+        }
+        var index = position + 1
+        while index + 2 < bytes.count {
+            if isEnd(index) {
+                position = index + 3
+                return
+            }
+            index += 1
+        }
+        throw PDFSyntaxError(reason: "unterminated inline image")
+    }
+}
+
+typealias PDFEdit = (range: Range<Int>, replacement: String)
+
+/// Returns the part of `bytes` within `range` with `edits` applied. They must be ordered and not overlap.
+func applyEdits(_ edits: [PDFEdit], to bytes: [UInt8], in range: Range<Int>) -> [UInt8] {
+    var result: [UInt8] = []
+    var position = range.lowerBound
+    for edit in edits {
+        result += bytes[position..<edit.range.lowerBound]
+        result += edit.replacement.utf8
+        position = edit.range.upperBound
+    }
+    return result + bytes[position..<range.upperBound]
+}
+
+/// Finds text in rendering mode 3 (invisible) in a content stream. `isInvisible` is the mode it starts with.
+/// `forms` lists the XObjects it draws and whether the mode is 3 at that point: a form inherits the mode.
+func findInvisibleText(in content: [UInt8], isInvisible: Bool) throws -> (edits: [PDFEdit], forms: [(name: String, isInvisible: Bool)]) {
+    var lexer = PDFLexer(content)
+    var isInvisible = isInvisible
+    var savedStates: [Bool] = []
+    var operands: [PDFLexer.Token] = []
+    var forms: [(name: String, isInvisible: Bool)] = []
+    var edits: [PDFEdit] = []
+    /// Removals since the last operator that sets the text position. Visible text that follows them
+    /// directly is positioned by the width of the removed text, so in that case the text is kept.
+    var pending: [PDFEdit] = []
+
+    while let token = try lexer.next() {
+        guard token.kind == .word else {
+            operands.append(token)
+            continue
+        }
+
+        let word = lexer.text(token.range)
+        switch word {
+        case "true", "false", "null":
+            operands.append(token)
+            continue
+        case "q": savedStates.append(isInvisible)
+        case "Q": isInvisible = savedStates.popLast() ?? isInvisible
+        case "Tr": isInvisible = operands.last.flatMap { Double(lexer.text($0.range)) } == 3
+        case "Do":
+            if let name = operands.last { forms.append((name: lexer.text(name.range), isInvisible: isInvisible)) }
+        case "ID": try lexer.skipInlineImageData()
+        case "BT", "Tm", "Td", "TD", "T*":
+            edits += pending
+            pending = []
+        case "Tj", "TJ", "'", "\"":
+            var replacement = ""
+            if word == "'" || word == "\"" {
+                // Both also move to the next line, and " sets the word and character spacing
+                edits += pending
+                pending = []
+                replacement = " T* "
+                if word == "\"" {
+                    guard operands.count == 3 else { throw PDFSyntaxError(reason: "wrong operands of a text operator") }
+                    replacement = " \(lexer.text(operands[0].range)) Tw \(lexer.text(operands[1].range)) Tc T* "
+                }
+            }
+            if isInvisible {
+                let start = operands.first?.range.lowerBound ?? token.range.lowerBound
+                pending.append((range: start..<token.range.upperBound, replacement: replacement))
+            } else {
+                pending = []
+            }
+        default: break
+        }
+        operands.removeAll(keepingCapacity: true)
+    }
+    return (edits + pending, forms)
+}
+
+/// The objects of a PDF file, found through its xref table.
+struct PDFObjects {
+    typealias Dictionary = [String: (value: Value, range: Range<Int>)]  // The range includes the key
+
+    indirect enum Value {
+        case integer(Int)
+        case name(String)
+        case reference(Int)
+        case array([Value])
+        case dictionary(Dictionary)
+        case other
+
+        var dictionary: Dictionary? {
+            if case .dictionary(let dictionary) = self { return dictionary }
+            return nil
+        }
+
+        func isName(_ expected: String) -> Bool {
+            if case .name(let name) = self { return name == expected }
+            return false
+        }
+    }
+
+    struct Object {
+        let value: Value
+        let range: Range<Int>
+        let stream: Range<Int>?
+    }
+
+    let bytes: [UInt8]
+    let trailer: Range<Int>
+    /// Offsets of the objects in use. Quartz may list an unused object at offset 0.
+    let offsets: [Int: Int]
+
+    init(_ bytes: [UInt8]) throws {
+        self.bytes = bytes
+        let marker = Array("startxref".utf8)
+        guard let start = bytes.indices.dropLast(marker.count).last(where: { bytes[$0] == marker[0] && bytes[$0...].starts(with: marker) })
+        else { throw PDFSyntaxError(reason: "no startxref") }
+
+        var lexer = PDFLexer(bytes, at: start + marker.count)
+        lexer.position = try PDFObjects.integer(&lexer)
+        try PDFObjects.expect("xref", &lexer)
+
+        var offsets: [Int: Int] = [:]
+        while let token = try lexer.next(), token.kind == .number {
+            lexer.position = token.range.lowerBound
+            let first = try PDFObjects.integer(&lexer)
+            let count = try PDFObjects.integer(&lexer)
+            guard first + count <= bytes.count else { throw PDFSyntaxError(reason: "wrong xref table") }
+            for index in 0..<count {
+                let offset = try PDFObjects.integer(&lexer)
+                _ = try PDFObjects.integer(&lexer)
+                guard let type = try lexer.next() else { throw PDFSyntaxError(reason: "incomplete xref table") }
+                if lexer.text(type.range) == "n", offset > 0 { offsets[first + index] = offset }
+            }
+        }
+        // The loop has read the word "trailer"
+        let (value, range) = try PDFObjects.value(&lexer)
+        guard let dictionary = value.dictionary, dictionary["/Prev"] == nil, dictionary["/XRefStm"] == nil, dictionary["/Encrypt"] == nil
+        else { throw PDFSyntaxError(reason: "unsupported trailer") }
+        self.offsets = offsets
+        trailer = range
+    }
+
+    /// Xref offsets have 10 digits; nothing read here is negative or larger.
+    private static func integer(_ lexer: inout PDFLexer) throws -> Int {
+        guard let token = try lexer.next(), let number = Int(lexer.text(token.range)), (0...9_999_999_999).contains(number)
+        else { throw PDFSyntaxError(reason: "expected a number before byte \(lexer.position)") }
+        return number
+    }
+
+    private static func expect(_ word: String, _ lexer: inout PDFLexer) throws {
+        guard let token = try lexer.next(), lexer.text(token.range) == word
+        else { throw PDFSyntaxError(reason: "expected '\(word)' before byte \(lexer.position)") }
+    }
+
+    private static func value(_ lexer: inout PDFLexer) throws -> (value: Value, range: Range<Int>) {
+        guard let token = try lexer.next() else { throw PDFSyntaxError(reason: "unexpected end of file") }
+
+        func nextIs(_ kind: PDFLexer.Kind) throws -> Bool {
+            var ahead = lexer
+            guard let next = try ahead.next() else { throw PDFSyntaxError(reason: "unexpected end of file") }
+            if next.kind == kind { lexer = ahead }
+            return next.kind == kind
+        }
+
+        var value = Value.other
+        switch token.kind {
+        case .name: value = .name(lexer.text(token.range))
+        case .number:
+            guard let number = Int(lexer.text(token.range)) else { break }
+            value = .integer(number)
+            var ahead = lexer
+            if let generation = try? ahead.next(), generation.kind == .number,
+                let word = try? ahead.next(), ahead.text(word.range) == "R" {
+                value = .reference(number)
+                lexer = ahead
+            }
+        case .arrayStart:
+            var items: [Value] = []
+            while try !nextIs(.arrayEnd) { items.append(try PDFObjects.value(&lexer).value) }
+            value = .array(items)
+        case .dictionaryStart:
+            var entries: Dictionary = [:]
+            while try !nextIs(.dictionaryEnd) {
+                guard let key = try lexer.next(), key.kind == .name else { throw PDFSyntaxError(reason: "invalid dictionary") }
+                let entry = try PDFObjects.value(&lexer)
+                entries[lexer.text(key.range)] = (value: entry.value, range: key.range.lowerBound..<entry.range.upperBound)
+            }
+            value = .dictionary(entries)
+        case .string, .word: break
+        case .arrayEnd, .dictionaryEnd: throw PDFSyntaxError(reason: "unexpected bracket before byte \(lexer.position)")
+        }
+        return (value, token.range.lowerBound..<lexer.position)
+    }
+
+    /// Returns nil if there is no such object.
+    func object(_ number: Int) throws -> Object? {
+        guard let offset = offsets[number] else { return nil }
+        var lexer = PDFLexer(bytes, at: offset)
+        guard try PDFObjects.integer(&lexer) == number else { throw PDFSyntaxError(reason: "object \(number) is not at its offset") }
+        _ = try PDFObjects.integer(&lexer)
+        try PDFObjects.expect("obj", &lexer)
+        let (value, range) = try PDFObjects.value(&lexer)
+        guard let dictionary = value.dictionary, let next = try lexer.next(), lexer.text(next.range) == "stream" else {
+            return Object(value: value, range: range, stream: nil)
+        }
+
+        var start = lexer.position
+        if start < bytes.count, bytes[start] == 0x0D { start += 1 }
+        if start < bytes.count, bytes[start] == 0x0A { start += 1 }
+        guard case .integer(let length)? = try resolve(dictionary["/Length"]?.value), (0...(bytes.count - start)).contains(length)
+        else { throw PDFSyntaxError(reason: "wrong length of stream \(number)") }
+        lexer.position = start + length
+        try PDFObjects.expect("endstream", &lexer)
+        return Object(value: value, range: range, stream: start..<start + length)
+    }
+
+    func resolve(_ value: Value?) throws -> Value? {
+        guard case .reference(let number)? = value else { return value }
+        return try object(number)?.value
+    }
+
+    /// Resources of a page may be inherited from its parents.
+    func resources(ofPage page: Dictionary) throws -> Dictionary? {
+        var node: Dictionary? = page
+        for _ in 0..<100 {  // Protects from a loop
+            if let resources = node?["/Resources"] { return try resolve(resources.value)?.dictionary }
+            node = try resolve(node?["/Parent"]?.value)?.dictionary
+        }
+        return nil
+    }
+}
+
+/// Removes invisible text from the pages and form XObjects of a PDF written by Quartz.
+/// The changed streams are added at the end with a new xref table; the rest of the file stays as it is.
+/// `inflate` decompresses zlib data.
+func removingInvisibleText(from data: Data, inflate: (Data) throws -> Data) throws -> Data {
+    let file = try PDFObjects([UInt8](data))
+    /// New contents by object number and by the mode it was drawn in, empty if nothing has changed.
+    var results: [Int: [Bool: [UInt8]]] = [:]
+
+    func process(_ number: Int, isInvisible: Bool, resources: PDFObjects.Dictionary?) throws {
+        guard results[number]?[isInvisible] == nil else { return }
+        results[number, default: [:]][isInvisible] = []
+
+        guard let object = try file.object(number), let dictionary = object.value.dictionary, let stream = object.stream
+        else { throw PDFSyntaxError(reason: "object \(number) is not a content stream") }
+        var content = Array(file.bytes[stream])
+        if let filter = try file.resolve(dictionary["/Filter"]?.value) {
+            var filters = [filter]
+            if case .array(let items) = filter { filters = items }
+            guard filters.allSatisfy({ $0.isName("/FlateDecode") }), filters.count <= 1, dictionary["/DecodeParms"] == nil
+            else { throw PDFSyntaxError(reason: "unsupported compression of stream \(number)") }
+            if !filters.isEmpty { content = [UInt8](try inflate(Data(content))) }
+        }
+
+        let found = try findInvisibleText(in: content, isInvisible: isInvisible)
+        if !found.edits.isEmpty {
+            results[number]?[isInvisible] = applyEdits(found.edits, to: content, in: content.indices)
+        }
+
+        let xObjects = try file.resolve(resources?["/XObject"]?.value)?.dictionary
+        for form in found.forms {
+            guard case .reference(let formNumber)? = xObjects?[form.name]?.value,
+                let formDictionary = try file.object(formNumber)?.value.dictionary,
+                formDictionary["/Subtype"]?.value.isName("/Form") == true
+            else { continue }
+            let formResources = try file.resolve(formDictionary["/Resources"]?.value)?.dictionary
+            try process(formNumber, isInvisible: form.isInvisible, resources: formResources ?? resources)
+        }
+    }
+
+    for number in file.offsets.keys.sorted() {
+        guard let page = try file.object(number)?.value.dictionary, page["/Type"]?.value.isName("/Page") == true,
+            let contents = page["/Contents"]?.value
+        else { continue }
+        guard case .reference(let contentNumber) = contents else { throw PDFSyntaxError(reason: "unsupported page contents") }
+        try process(contentNumber, isInvisible: false, resources: file.resources(ofPage: page))
+    }
+
+    var output = file.bytes
+    var offsets = file.offsets
+    for (number, variants) in results.sorted(by: { $0.key < $1.key }) {
+        // A form drawn in both modes keeps the text that is visible in one of them
+        guard let content = variants[false] ?? variants[true], !content.isEmpty,
+            let object = try file.object(number), let dictionary = object.value.dictionary, let length = dictionary["/Length"]
+        else { continue }
+        // Not compressed: Quartz writes these streams again anyway
+        var edits: [PDFEdit] = [(range: length.range, replacement: "/Length \(content.count)")]
+        if let filter = dictionary["/Filter"] { edits.append((range: filter.range, replacement: "")) }
+        edits.sort { $0.range.lowerBound < $1.range.lowerBound }
+
+        output += "\n".utf8
+        offsets[number] = output.count
+        output += "\(number) 0 obj\n".utf8
+        output += applyEdits(edits, to: file.bytes, in: object.range)
+        output += "\nstream\n".utf8
+        output += content
+        output += "\nendstream\nendobj\n".utf8
+    }
+
+    let start = output.count
+    let count = (offsets.keys.max() ?? 0) + 1
+    output += "xref\n0 \(count)\n0000000000 65535 f \n".utf8
+    for number in 1..<max(count, 1) {
+        let offset = String(offsets[number] ?? 0)
+        output += String(repeating: "0", count: max(10 - offset.count, 0)).utf8
+        output += "\(offset) \(offsets[number] == nil ? "65535 f" : "00000 n") \n".utf8
+    }
+    output += "trailer\n".utf8
+    output += file.bytes[file.trailer]
+    output += "\nstartxref\n\(start)\n%%EOF\n".utf8
+    return Data(output)
+}
+
 // MARK: - Page Geometry
 
 /// Placement of a source page on the output page, whose media box starts at zero and has no /Rotate.
@@ -489,11 +915,72 @@ func drawOriginalPage(_ originalPage: CGPDFPage, of document: PDFDocument, pdfCo
     }
 }
 
-/// Recognizes text in `cgImage` and draws it invisibly over the current page of `pdfContext`.
-/// Throws if Vision fails; nothing is drawn in that case. No text found is not an error.
-func addTextLayer(cgImage: CGImage, pdfContext: CGContext, pageBounds: CGRect, debug: Bool) throws -> String {
-    var extractedText = ""
+/// Decompresses zlib data. On macOS "zlib" means a raw deflate stream, without the zlib header and checksum.
+func inflateZlib(_ data: Data) throws -> Data {
+    let bytes = [UInt8](data)
+    guard bytes.count > 6, bytes[0] & 0x0F == 8, bytes[1] & 0x20 == 0 else { throw PDFSyntaxError(reason: "invalid zlib data") }
+    let checksum = bytes.suffix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+    if checksum == 1 { return Data() }  // Adler-32 of no data
 
+    let result = try NSData(data: Data(bytes[2..<bytes.count - 4])).decompressed(using: .zlib) as Data
+    var a: UInt32 = 1
+    var b: UInt32 = 0
+    for byte in [UInt8](result) {
+        a = (a + UInt32(byte)) % 65521
+        b = (b + a) % 65521
+    }
+    guard b << 16 | a == checksum else { throw PDFSyntaxError(reason: "corrupt zlib data") }
+    return result
+}
+
+/// Copies all pages of `document` and removes the invisible text, such as an old OCR layer.
+/// In the result pages are not rotated and their media boxes start at zero.
+func copyWithoutInvisibleText(_ document: PDFDocument) -> Result<Data, OCRError> {
+    let copy = NSMutableData()
+    guard let consumer = CGDataConsumer(data: copy), let context = CGContext(consumer: consumer, mediaBox: nil, nil) else {
+        return .failure(.ocrProcessingFailed("Failed to create PDF context"))
+    }
+    for pageIndex in 0..<document.pageCount {
+        guard let page = document.page(at: pageIndex), let originalPage = page.pageRef else {
+            return .failure(.ocrProcessingFailed("Unable to copy page \(pageIndex + 1)"))
+        }
+        let geometry = pageGeometry(
+            mediaBox: page.bounds(for: .mediaBox), cropBox: page.bounds(for: .cropBox), rotation: page.rotation)
+        beginPage(geometry, in: context)
+        guard drawOriginalPage(originalPage, of: document, pdfContext: context, transform: geometry.transform) else {
+            return .failure(.ocrProcessingFailed("Copying page \(pageIndex + 1) timed out after \(pageRenderTimeoutSeconds)s"))
+        }
+        context.endPDFPage()
+    }
+    context.closePDF()
+
+    do {
+        let result = try removingInvisibleText(from: copy as Data, inflate: inflateZlib)
+        guard let check = suppressingStderr({ PDFDocument(data: result) }), check.pageCount == document.pageCount else {
+            return .failure(.ocrProcessingFailed("Unable to remove the old text layer: the result is not a valid PDF"))
+        }
+        return .success(result)
+    } catch {
+        let reason = (error as? PDFSyntaxError)?.reason ?? error.localizedDescription
+        return .failure(.ocrProcessingFailed("Unable to remove the old text layer: \(reason)"))
+    }
+}
+
+/// Whether text on `page` covers at least half the width of the line at `rect`.
+func hasText(on page: PDFPage, at rect: CGRect) -> Bool {
+    // Select a slightly larger area, then ignore neighbouring lines
+    guard let selection = page.selection(for: rect.insetBy(dx: 0, dy: -rect.height / 4)) else { return false }
+    let coveredWidth = selection.selectionsByLine().reduce(CGFloat(0)) { width, line in
+        let bounds = line.bounds(for: page)
+        let isBlank = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !isBlank, bounds.midY > rect.minY, bounds.midY < rect.maxY else { return width }
+        return width + bounds.intersection(rect).width
+    }
+    return coveredWidth >= rect.width / 2
+}
+
+/// Throws if Vision fails. No text found is not an error.
+func recognizeLines(in cgImage: CGImage) throws -> [VNRecognizedTextObservation] {
     let request = VNRecognizeTextRequest()
 
     if #available(macOS 13.0, *) {
@@ -504,16 +991,25 @@ func addTextLayer(cgImage: CGImage, pdfContext: CGContext, pageBounds: CGRect, d
 
     let requestHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     try requestHandler.perform([request])
+    return request.results ?? []
+}
+
+/// Draws recognized lines invisibly over the current page of `pdfContext`, except those that are
+/// already on `existingPage` as text. Returns the text of all lines.
+func addTextLayer(
+    _ observations: [VNRecognizedTextObservation], pdfContext: CGContext, pageBounds: CGRect, existingPage: PDFPage? = nil, debug: Bool
+) -> String {
+    var extractedText = ""
 
     // Extract text from results
-    for observation in request.results ?? [] {
+    for observation in observations {
         if let topCandidate = observation.topCandidates(1).first {
             extractedText.append(topCandidate.string + " ")
         }
     }
 
     // Draw invisible text layer for search/selection
-    for observation in request.results ?? [] {
+    for observation in observations {
         guard let topCandidate = observation.topCandidates(1).first else { continue }
         let normalizedRect = observation.boundingBox
         let textRect = VNImageRectForNormalizedRect(normalizedRect, Int(pageBounds.size.width), Int(pageBounds.size.height))
@@ -523,6 +1019,7 @@ func addTextLayer(cgImage: CGImage, pdfContext: CGContext, pageBounds: CGRect, d
             pdfContext.stroke(textRect)
             print("Detected text: \(topCandidate.string) at \(textRect)")
         }
+        if let page = existingPage, hasText(on: page, at: textRect) { continue }
 
         let text = topCandidate.string
         let attributedString = NSAttributedString(
@@ -573,10 +1070,16 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         return .failure(.fileLoadFailed("PDF is password-protected"))
     }
 
+    // For redoOCR: a copy of the PDF without the old text layer, used instead of the file
+    var cleanedPDF: Data?
     if pdfHasTextLayer(pdfURL: pdfURL) {
         if redoOCR {
             if debug {
                 print("PDF already has a text layer. Redoing OCR.")
+            }
+            switch copyWithoutInvisibleText(inputPDF) {
+            case .success(let data): cleanedPDF = data
+            case .failure(let error): return .failure(error)
             }
         } else {
             if debug {
@@ -610,7 +1113,14 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
     }
 
     let pageCount = inputPDF.pageCount
+    let openDocument = { () -> PDFDocument? in
+        suppressingStderr { cleanedPDF.map { PDFDocument(data: $0) } ?? PDFDocument(url: pdfURL) }
+    }
     var document = inputPDF
+    if cleanedPDF != nil {
+        guard let cleaned = openDocument() else { return .failure(.ocrProcessingFailed("Unable to read the PDF without its old text layer")) }
+        document = cleaned
+    }
     var unrecognizedPages: [UnrecognizedPage] = []
 
     for pageIndex in 0..<pageCount {
@@ -621,7 +1131,7 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
 
         let rotation = page.rotation  // 0, 90, 180, or 270
         // PDFPage.bounds returns boxes before rotation; the output page has the rotated size
-        let geometry = pageGeometry(
+        var geometry = pageGeometry(
             mediaBox: page.bounds(for: .mediaBox), cropBox: page.bounds(for: .cropBox), rotation: rotation)
         let pageBounds = geometry.mediaBox
 
@@ -630,6 +1140,7 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         }
 
         var cgImage: CGImage?
+        var observations: [VNRecognizedTextObservation] = []
         var failureReason: String?
 
         switch renderPageForOCR(page, of: document, pageBounds: pageBounds) {
@@ -638,13 +1149,30 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         case .failure(let error):
             failureReason = error.reason
             // A stuck thread may still be using this document: continue with a fresh copy
-            guard let reopened = suppressingStderr({ PDFDocument(url: pdfURL) }),
+            guard let reopened = openDocument(),
                 let reopenedPage = reopened.page(at: pageIndex)
             else {
                 return .failure(.ocrProcessingFailed("Unable to read page \(pageNumber) again: \(error.reason)"))
             }
             document = reopened
             page = reopenedPage
+        }
+
+        if let cgImage = cgImage {
+            do {
+                observations = try recognizeLines(in: cgImage)
+            } catch {
+                failureReason = "text recognition failed: \(error.localizedDescription)"
+            }
+        }
+
+        // Without new text keep the old one: copy the page from the input
+        var sourceDocument = document
+        if failureReason != nil, cleanedPDF != nil, let inputPage = inputPDF.page(at: pageIndex) {
+            sourceDocument = inputPDF
+            page = inputPage
+            geometry = pageGeometry(
+                mediaBox: page.bounds(for: .mediaBox), cropBox: page.bounds(for: .cropBox), rotation: page.rotation)
         }
 
         let originalPage = page.pageRef
@@ -655,20 +1183,16 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         beginPage(geometry, in: pdfContext)
 
         if let originalPage = originalPage {
-            guard drawOriginalPage(originalPage, of: document, pdfContext: pdfContext, transform: geometry.transform) else {
+            guard drawOriginalPage(originalPage, of: sourceDocument, pdfContext: pdfContext, transform: geometry.transform) else {
                 return .failure(.ocrProcessingFailed("Copying page \(pageNumber) timed out after \(pageRenderTimeoutSeconds)s"))
             }
         } else if let cgImage = cgImage {
             pdfContext.draw(cgImage, in: pageBounds)
         }
 
-        if let cgImage = cgImage {
-            do {
-                allExtractedText.append(try addTextLayer(cgImage: cgImage, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug))
-            } catch {
-                failureReason = "text recognition failed: \(error.localizedDescription)"
-            }
-        }
+        let existingPage = cleanedPDF == nil ? nil : page
+        allExtractedText.append(
+            addTextLayer(observations, pdfContext: pdfContext, pageBounds: pageBounds, existingPage: existingPage, debug: debug))
 
         pdfContext.endPDFPage()
 
@@ -733,19 +1257,18 @@ func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = 
         return .failure(.ocrProcessingFailed("Failed to create PDF context"))
     }
 
-    pdfContext.beginPage(mediaBox: &pageBounds)
-    pdfContext.draw(cgImage, in: pageBounds)
-    let recognition = Result { try addTextLayer(cgImage: cgImage, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug) }
-    pdfContext.endPage()
-    pdfContext.closePDF()
-
-    let extractedText: String
-    switch recognition {
-    case .success(let text):
-        extractedText = text
-    case .failure(let error):
+    let observations: [VNRecognizedTextObservation]
+    do {
+        observations = try recognizeLines(in: cgImage)
+    } catch {
         return .failure(.ocrProcessingFailed("Text recognition failed: \(error.localizedDescription)"))
     }
+
+    pdfContext.beginPage(mediaBox: &pageBounds)
+    pdfContext.draw(cgImage, in: pageBounds)
+    let extractedText = addTextLayer(observations, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug)
+    pdfContext.endPage()
+    pdfContext.closePDF()
 
     do {
         try pdfData.write(to: URL(fileURLWithPath: outputPDFPath), options: .atomic)

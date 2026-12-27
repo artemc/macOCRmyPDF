@@ -161,7 +161,7 @@ If processing a file fails, its original is moved back from `-source`. If the `-
 - **Summary report**: Shows processed, skipped, and failed counts
 
 ### Behavior
-- **PDFs with existing text layers** are automatically skipped to prevent double-processing
+- **PDFs with existing text layers** are automatically skipped to prevent double-processing. `--redo-ocr` replaces their invisible text; visible text stays and is not added again
 - **Image files** (PNG, JPG, JPEG) are converted to searchable PDFs
 - **Image-only PDFs** have an invisible OCR text layer added to each page
 - **Pages that cannot be recognized** are copied without a text layer, and a warning lists their numbers. If no page can be recognized, the file fails
@@ -177,6 +177,7 @@ If processing a file fails, its original is moved back from `-source`. If the `-
 
 ### Limitations
 - Links, bookmarks, annotations, form fields and metadata of the original PDF are not carried over to the result
+- `--redo-ocr` replaces only text stored as invisible. An old text layer hidden in another way, such as under the page image, is kept, and new text is not added over it
 - The text language is detected automatically only on macOS 13 or later
 
 ### Important Notes

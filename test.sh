@@ -546,8 +546,8 @@ test_output_same_as_input() {
     assert_success "Original a.pdf is unchanged"
 }
 
-# Create a PDF. Each page is "<width> <height> <rotation> <ink|blank|text> [<x> <y> [<crop box>]]":
-# <x> <y> is the media box origin, <crop box> is "<x0> <y0> <x1> <y1>". Only "text" pages have a text layer.
+# Create a PDF. Each page is "<width> <height> <rotation> <ink|blank|text|hidden> [<x> <y> [<crop box>]]":
+# <x> <y> is the media box origin, <crop box> is "<x0> <y0> <x1> <y1>". "text" and "hidden" (invisible) pages have a text layer.
 make_test_pdf() {
     python3 - "$@" <<'PY'
 import sys
@@ -561,7 +561,8 @@ for i, (w, h, rotation, kind, *boxes) in enumerate(pages):
     x, y = map(int, boxes[:2] or (0, 0))
     crop = "/CropBox [%s] " % " ".join(boxes[2:]) if boxes[2:] else ""
     ink = {"ink": "%d %d %d %d re f" % (x + w // 4, y + h // 4, w // 2, h // 2),
-           "text": "BT /F1 24 Tf %d %d Td (Hello world) Tj ET" % (x + 20, y + 20)}.get(kind, "")
+           "text": "BT /F1 24 Tf %d %d Td (Hello world) Tj ET" % (x + 20, y + 20),
+           "hidden": "BT 3 Tr /F1 24 Tf %d %d Td (Hello world) Tj ET" % (x + 20, y + 20)}.get(kind, "")
     objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [%d %d %d %d] %s/Rotate %s "
                    "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> "
                    "/Contents %d 0 R >>" % (x, y, x + w, y + h, crop, rotation, 4 + 2 * i))
@@ -954,6 +955,64 @@ CASES
     assert_success "Contents are unchanged after errors"
 }
 
+# Print the text of every page on its own line
+pdf_text() {
+    if [ ! -x "$TEST_DIR/pdf-text" ]; then
+        cat > "$TEST_DIR/pdf-text.swift" <<'SWIFT'
+import Foundation
+import PDFKit
+
+guard let document = PDFDocument(url: URL(fileURLWithPath: CommandLine.arguments[1])) else { exit(1) }
+for index in 0..<document.pageCount {
+    let words = (document.page(at: index)?.string ?? "").split(whereSeparator: { $0.isWhitespace })
+    print("\(index + 1): \(words.joined(separator: " "))")
+}
+SWIFT
+        swiftc "$TEST_DIR/pdf-text.swift" -o "$TEST_DIR/pdf-text" || return 1
+    fi
+    "$TEST_DIR/pdf-text" "$1"
+}
+
+# Test 29: --redo-ocr replaces the old text layer
+test_redo_ocr() {
+    echo -e "\n${BLUE}=== Test 29: Redo OCR Replaces the Old Text Layer ===${NC}"
+
+    local dir="$TEST_DIR/redo" length first_length size first_size file
+    mkdir -p "$dir"
+    ./macocrpdf in.png "$dir/0.pdf" > /dev/null 2>&1
+    first_length=$(pdf_text "$dir/0.pdf" | wc -c)
+    first_size=$(wc -c < "$dir/0.pdf")
+    [ "$first_length" -gt 100 ]
+    assert_success "Sample has a text layer"
+
+    for file in 1 2; do
+        ./macocrpdf "$dir/$((file - 1)).pdf" "$dir/$file.pdf" --redo-ocr > /dev/null 2>&1
+        assert_success "Run $file with --redo-ocr completes"
+        # Recognition of the rendered page may differ a little; a doubled layer is twice as long
+        length=$(pdf_text "$dir/$file.pdf" | wc -c)
+        [ "$length" -gt $((first_length * 7 / 10)) ] && [ "$length" -lt $((first_length * 13 / 10)) ]
+        assert_success "Text is not doubled or lost after run $file ($length characters, was $first_length)"
+        [ "$(describe_pdf "$dir/$file.pdf")" = "$(describe_pdf "$dir/0.pdf")" ] && grep -a -q "/Subtype */Image" "$dir/$file.pdf"
+        assert_success "Page size and image are kept after run $file"
+        size=$(wc -c < "$dir/$file.pdf")
+        [ "$size" -lt $((first_size * 12 / 10)) ]
+        assert_success "File does not grow after run $file ($size bytes, was $first_size)"
+    done
+
+    # Visible text stays once; invisible text goes away, except on page 4, which cannot be rendered for OCR
+    mkdir "$dir/mixed"
+    make_test_pdf "$dir/mixed/a.pdf" "300 400 0 text" "320 420 90 blank" "320 420 0 text 100 -200" \
+        "10000000 10000000 0 hidden" "300 400 0 hidden"
+    OUTPUT=$(./macocrpdf "$dir/mixed" "$dir/mixed-out" --redo-ocr 2>&1)
+    assert_success "PDF with visible and invisible text is processed"
+    [ "$(pdf_text "$dir/mixed-out/a.pdf")" = "$(printf '1: Hello world\n2: \n3: Hello world\n4: Hello world\n5: ')" ]
+    assert_success "Visible text is not repeated, old invisible text is kept only without a replacement"
+    [ "$(describe_pdf "$dir/mixed-out/a.pdf")" = "$(printf '300x400 ink\n420x320 blank\n320x420 ink\n10000000x10000000 blank\n300x400 blank')" ]
+    assert_success "Page count, order, sizes and content are kept"
+    echo "$OUTPUT" | grep -q "a.pdf: page(s) 4" && ! echo "$OUTPUT" | grep -q "Low Quality"
+    assert_success "Only the page without new text is reported"
+}
+
 # Run all tests
 main() {
     echo -e "${BLUE}╔════════════════════════════════════════════╗${NC}"
@@ -990,6 +1049,7 @@ main() {
     test_locked_pdf
     test_page_boxes
     test_single_file_inplace
+    test_redo_ocr
 
     # Summary
     echo -e "\n${BLUE}╔════════════════════════════════════════════╗${NC}"
