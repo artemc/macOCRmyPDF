@@ -460,6 +460,89 @@ test_relative_output_directory() {
     assert_success "Relative output directory works correctly"
 }
 
+# Test 16: Name conflicts between sources
+test_name_conflicts() {
+    echo -e "\n${BLUE}=== Test 16: Name Conflicts ===${NC}"
+
+    mkdir -p "$TEST_DIR/names"
+    cp in.png "$TEST_DIR/names/a.png"
+    cp in.png "$TEST_DIR/names/b.png"
+    cp in.png "$TEST_DIR/names/b.jpg"
+    cp in.png "$TEST_DIR/names/c.png"
+    ./macocrpdf in.png "$TEST_DIR/names/a.pdf" > /dev/null 2>&1
+
+    # Clear log
+    rm -f ocr-process.log
+
+    # --redo-ocr so that a.pdf is processed too, not skipped
+    OUTPUT=$(./macocrpdf "$TEST_DIR/names/" --redo-ocr 2>&1)
+    assert_success "Directory with name conflicts is processed"
+
+    # PDF source keeps its name, the image gets its full name
+    assert_file_exists "$TEST_DIR/names-ocr/a.pdf"
+    assert_file_exists "$TEST_DIR/names-ocr/a.png.pdf"
+
+    # Images only: all of them get full names
+    assert_file_exists "$TEST_DIR/names-ocr/b.png.pdf"
+    assert_file_exists "$TEST_DIR/names-ocr/b.jpg.pdf"
+    assert_file_not_exists "$TEST_DIR/names-ocr/b.pdf"
+
+    # No conflict: name is unchanged
+    assert_file_exists "$TEST_DIR/names-ocr/c.pdf"
+
+    echo "$OUTPUT" | grep -q "Name conflict: output is named a.png.pdf"
+    assert_success "Renamed output is reported"
+    assert_contains "ocr-process.log" "Name conflict: output for a.png is named a.png.pdf"
+}
+
+# Test 17: Inplace mode must not overwrite a skipped PDF
+test_inplace_name_conflict() {
+    echo -e "\n${BLUE}=== Test 17: Inplace Mode - Name Conflict Keeps Originals ===${NC}"
+
+    mkdir -p "$TEST_DIR/inplace-names"
+    cp in.png "$TEST_DIR/inplace-names/a.png"
+
+    # a.pdf has a text layer: it is skipped and stays in place without a backup
+    ./macocrpdf in.png "$TEST_DIR/inplace-names/a.pdf" > /dev/null 2>&1
+    cp "$TEST_DIR/inplace-names/a.pdf" "$TEST_DIR/a-original.pdf"
+
+    ./macocrpdf "$TEST_DIR/inplace-names/" --inplace > /dev/null 2>&1
+    assert_success "Inplace mode with name conflict completes"
+
+    cmp -s "$TEST_DIR/a-original.pdf" "$TEST_DIR/inplace-names/a.pdf"
+    assert_success "Skipped a.pdf is unchanged"
+
+    assert_file_exists "$TEST_DIR/inplace-names/a.png.pdf"
+
+    cmp -s in.png "$TEST_DIR/inplace-names-source/a.png"
+    assert_success "Original a.png is in the backup"
+}
+
+# Test 18: Output must not be the input itself
+test_output_same_as_input() {
+    echo -e "\n${BLUE}=== Test 18: Output Same as Input ===${NC}"
+
+    mkdir -p "$TEST_DIR/same"
+    ./macocrpdf in.png "$TEST_DIR/same/a.pdf" > /dev/null 2>&1
+    cp "$TEST_DIR/same/a.pdf" "$TEST_DIR/same-original.pdf"
+    ln -s same "$TEST_DIR/same-link"
+
+    local out
+    for out in "$TEST_DIR/same" "$TEST_DIR/same/" "$TEST_DIR/same/../same/." "$TEST_DIR/same-link"; do
+        OUTPUT=$(./macocrpdf "$TEST_DIR/same" "$out" --redo-ocr 2>&1)
+        [ $? -eq 1 ]
+        assert_success "Exit code 1 for output directory $out"
+        echo "$OUTPUT" | grep -q -- "--inplace"
+        assert_success "Error suggests --inplace"
+    done
+
+    ./macocrpdf "$TEST_DIR/same/a.pdf" "$TEST_DIR/same-link/a.pdf" --redo-ocr > /dev/null 2>&1
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 when output file is the input file"
+
+    cmp -s "$TEST_DIR/same-original.pdf" "$TEST_DIR/same/a.pdf"
+    assert_success "Original a.pdf is unchanged"
+}
 
 # Run all tests
 main() {
@@ -484,6 +567,9 @@ main() {
     test_conflicting_flags
     test_dot_directory
     test_relative_output_directory
+    test_name_conflicts
+    test_inplace_name_conflict
+    test_output_same_as_input
 
     # Summary
     echo -e "\n${BLUE}╔════════════════════════════════════════════╗${NC}"

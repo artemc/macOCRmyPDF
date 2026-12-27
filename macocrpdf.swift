@@ -181,6 +181,69 @@ func setupInplaceMode(inputDir: String) -> String? {
     return sourceDir
 }
 
+// MARK: - Output Path Planning
+
+/// Identifies a file regardless of how its path is spelled (case, symlinks, "..").
+struct FileIdentity: Hashable {
+    let device: UInt64
+    let inode: UInt64
+
+    init?(path: String) {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        device = UInt64(truncatingIfNeeded: info.st_dev)
+        inode = UInt64(truncatingIfNeeded: info.st_ino)
+    }
+}
+
+func isSameFile(_ path1: String, _ path2: String) -> Bool {
+    guard let id1 = FileIdentity(path: path1), let id2 = FileIdentity(path: path2) else { return false }
+    return id1 == id2
+}
+
+/// Assigns a unique output path to every source; results are in the order of `sources`.
+/// The name is <stem>.pdf unless several sources claim it or `isTaken(candidate, source)` is true.
+/// On conflict a PDF source keeps <stem>.pdf, the others get <full name>.pdf (a.png -> a.png.pdf),
+/// with a numeric suffix if that is also in use. Paths are compared case-insensitively, as on APFS.
+/// Depends only on Foundation; does not depend on the order of `sources`.
+func planOutputPaths(
+    sources: [(path: String, outputDir: String)],
+    isTaken: (_ candidate: String, _ source: String) -> Bool
+) -> [(path: String, renamed: Bool)] {
+    func outputPath(_ index: Int, _ name: String) -> String {
+        "\(sources[index].outputDir)/\(name).pdf"
+    }
+    let fileNames = sources.map { ($0.path as NSString).lastPathComponent }
+    let preferred = sources.indices.map { outputPath($0, (fileNames[$0] as NSString).deletingPathExtension) }
+    let sortedIndices = sources.indices.sorted { sources[$0].path < sources[$1].path }
+
+    var planned = [String?](repeating: nil, count: sources.count)
+    var used = Set<String>()
+
+    // Settle all <stem>.pdf names first, so that fallback names cannot claim them
+    for (key, claimants) in Dictionary(grouping: sortedIndices, by: { preferred[$0].lowercased() }) {
+        let available = claimants.filter { !isTaken(preferred[$0], sources[$0].path) }
+        let pdfs = available.filter { (fileNames[$0] as NSString).pathExtension.lowercased() == "pdf" }
+        let exactPDF = pdfs.first { fileNames[$0] == (preferred[$0] as NSString).lastPathComponent }
+        guard let winner = exactPDF ?? pdfs.first ?? (claimants.count == 1 ? available.first : nil) else { continue }
+        planned[winner] = preferred[winner]
+        used.insert(key)
+    }
+
+    for index in sortedIndices where planned[index] == nil {
+        var candidate = outputPath(index, fileNames[index])
+        var suffix = 2
+        while used.contains(candidate.lowercased()) || isTaken(candidate, sources[index].path) {
+            candidate = outputPath(index, "\(fileNames[index])-\(suffix)")
+            suffix += 1
+        }
+        planned[index] = candidate
+        used.insert(candidate.lowercased())
+    }
+
+    return sources.indices.map { (path: planned[$0] ?? preferred[$0], renamed: planned[$0] != preferred[$0]) }
+}
+
 func processImageToPDF(cgImage: CGImage, originalPDFPage: CGPDFPage? = nil, pdfContext: CGContext, pageBounds: CGRect, pageRotation: Int = 0, debug: Bool) -> String {
     var extractedText = ""
 
@@ -512,29 +575,44 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
     logToFile("Found \(actualFiles.count) files to process", logPath: logPath)
     print("Found \(actualFiles.count) file(s) to process\n")
 
+    // Determine output directories preserving directory structure
+    let inputDirStandardized = URL(fileURLWithPath: inputDir).standardizedFileURL.path
+    let relativePaths = actualFiles.map { fileURL -> String in
+        let fileDirStandardized = fileURL.deletingLastPathComponent().standardizedFileURL.path
+        guard fileDirStandardized.hasPrefix(inputDirStandardized) else { return "" }
+        let relativePath = String(fileDirStandardized.dropFirst(inputDirStandardized.count))
+        return relativePath.hasPrefix("/") ? String(relativePath.dropFirst()) : relativePath
+    }
+    let outputRoot = URL(fileURLWithPath: outputDir).path
+    let outputDirs = relativePaths.map { $0.isEmpty ? outputRoot : "\(outputRoot)/\($0)" }
+
+    // Plan all output paths before anything is moved or written.
+    // Inplace: any existing file is off limits, except the source itself (it is moved to backup first).
+    // Otherwise: an output must never be one of the input files.
+    let inputIdentities = Set(actualFiles.compactMap { FileIdentity(path: $0.path) })
+    let isTaken = { (candidate: String, source: String) -> Bool in
+        if inplace {
+            return fileManager.fileExists(atPath: candidate) && !isSameFile(candidate, source)
+        }
+        return FileIdentity(path: candidate).map { inputIdentities.contains($0) } ?? false
+    }
+    let plannedOutputs = planOutputPaths(
+        sources: zip(actualFiles, outputDirs).map { (path: $0.path, outputDir: $1) },
+        isTaken: isTaken
+    )
+
     // Process each file
     for (index, fileURL) in actualFiles.enumerated() {
         let fileName = fileURL.lastPathComponent
         let fileExtension = fileURL.pathExtension.lowercased()
-        let baseNameWithoutExt = fileURL.deletingPathExtension().lastPathComponent
 
         print("Processing \(index + 1)/\(actualFiles.count): \(fileName)")
         logToFile("Processing file \(index + 1)/\(actualFiles.count): \(fileName)", logPath: logPath)
 
-        // Determine output path preserving directory structure
-        let inputDirStandardized = URL(fileURLWithPath: inputDir).standardizedFileURL.path
-        let fileDirStandardized = fileURL.deletingLastPathComponent().standardizedFileURL.path
-        
-        var relativePath = ""
-        if fileDirStandardized.hasPrefix(inputDirStandardized) {
-            relativePath = String(fileDirStandardized.dropFirst(inputDirStandardized.count))
-            if relativePath.hasPrefix("/") {
-                relativePath = String(relativePath.dropFirst())
-            }
-        }
-        
-        let fileOutputDir = relativePath.isEmpty ? outputDir : "\(outputDir)/\(relativePath)"
-        
+        let relativePath = relativePaths[index]
+        let fileOutputDir = outputDirs[index]
+        let outputPath = plannedOutputs[index].path
+
         if !fileManager.fileExists(atPath: fileOutputDir) {
             do {
                 try fileManager.createDirectory(atPath: fileOutputDir, withIntermediateDirectories: true)
@@ -546,9 +624,6 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
             }
         }
 
-        // Determine output path
-        let outputPath = URL(fileURLWithPath: fileOutputDir).appendingPathComponent("\(baseNameWithoutExt).pdf").path
-
         // In inplace mode, check if file will be skipped before moving it
         if inplace && fileExtension == "pdf" && !redoOCR && pdfHasTextLayer(pdfURL: fileURL) {
             // File already has text layer - leave it in place, no backup needed
@@ -557,6 +632,22 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
             logToFile("Skipped \(fileName): already has text layer (left in place)", logPath: logPath)
             print("")
             continue
+        }
+
+        // Re-check in case the file appeared after planning
+        if isTaken(outputPath, fileURL.path) {
+            result.failed += 1
+            result.errors.append((fileName, "Output would overwrite an existing file: \(outputPath)"))
+            print("  Failed: Output would overwrite an existing file")
+            logToFile("Failed \(fileName): output would overwrite \(outputPath)", logPath: logPath)
+            print("")
+            continue
+        }
+
+        if plannedOutputs[index].renamed {
+            let outputName = (outputPath as NSString).lastPathComponent
+            print("  Name conflict: output is named \(outputName)")
+            logToFile("Name conflict: output for \(fileName) is named \(outputName)", logPath: logPath)
         }
 
         // In inplace mode, move file to backup before processing
@@ -738,6 +829,12 @@ if isDirectory.boolValue {
             outputDir = parentDir.appendingPathComponent("\(dirName)-ocr").path
         }
 
+        if isSameFile(inputPath, outputDir) {
+            print("Error: Output directory is the same as the input directory")
+            print("Use --inplace to replace files in the original directory (originals are backed up)")
+            exit(1)
+        }
+
         let batchResult = processBatch(inputDir: inputPath, outputDir: outputDir, inplace: false, recursive: recursiveMode, backupDir: nil, debug: debugMode, redoOCR: redoOCRMode)
         if batchResult.failed > 0 { exit(2) }
     }
@@ -756,6 +853,12 @@ if isDirectory.boolValue {
         outputPDFPath = inputURL.deletingLastPathComponent()
             .appendingPathComponent("\(stem)_ocr.pdf").path
     }
+    if isSameFile(inputPath, outputPDFPath) {
+        print("Error: Output file is the same as the input file")
+        print("Specify a different output path to keep the original")
+        exit(1)
+    }
+
     let fileExtension = (inputPath as NSString).pathExtension.lowercased()
 
     let result: Result<String, OCRError>
