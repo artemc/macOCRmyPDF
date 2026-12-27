@@ -15,6 +15,8 @@ private let isoFormatter = ISO8601DateFormatter()
 /// Temporarily redirects stderr to /dev/null while executing the closure.
 /// CoreGraphics prints non-fatal warnings (e.g. JBIG2 stream errors) to stderr
 /// that cannot be caught or suppressed any other way.
+/// stderr is process-wide, so call this from the main thread only: overlapping calls would
+/// restore it in the wrong order. For background work see `finishesInTime`.
 func suppressingStderr<T>(_ body: () -> T) -> T {
     let originalStderr = dup(STDERR_FILENO)
     let devNull = open("/dev/null", O_WRONLY)
@@ -28,6 +30,23 @@ func suppressingStderr<T>(_ body: () -> T) -> T {
         close(originalStderr)
     }
     return result
+}
+
+/// Runs `body` on a background thread and waits up to `pageRenderTimeoutSeconds`.
+/// CoreGraphics cannot be interrupted, so after a timeout (false) `body` may still be running:
+/// the caller must not touch anything `body` uses.
+/// stderr is redirected by the waiting thread, so a stuck `body` cannot leave it in /dev/null.
+func finishesInTime(_ body: @escaping () -> Void) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    // Start the work only after stderr is redirected
+    let result = suppressingStderr { () -> DispatchTimeoutResult in
+        DispatchQueue(label: "com.macocrpdf.render").async {
+            body()
+            done.signal()
+        }
+        return done.wait(timeout: .now() + .seconds(pageRenderTimeoutSeconds))
+    }
+    return result == .success
 }
 
 func defaultPDFMetadata() -> [CFString: Any] {
@@ -47,12 +66,33 @@ enum OCRError: Error {
     case outputWriteFailed(String)
 }
 
+/// Page numbers start at 1.
+struct UnrecognizedPage {
+    let number: Int
+    let reason: String
+}
+
+struct OCROutput {
+    let text: String
+    /// Pages copied to the output without recognized text because rendering or OCR failed.
+    var unrecognizedPages: [UnrecognizedPage] = []
+
+    var unrecognizedPageNumbers: String {
+        unrecognizedPages.map { String($0.number) }.joined(separator: ", ")
+    }
+}
+
+struct PageRenderError: Error {
+    let reason: String
+}
+
 struct BatchResult {
     var processed: Int = 0
     var skipped: Int = 0
     var failed: Int = 0
     var lowQuality: Int = 0
     var errors: [(String, String)] = []
+    var incomplete: [(fileName: String, pages: String)] = []
 }
 
 func pdfHasTextLayer(pdfURL: URL) -> Bool {
@@ -244,26 +284,57 @@ func planOutputPaths(
     return sources.indices.map { (path: planned[$0] ?? preferred[$0], renamed: planned[$0] != preferred[$0]) }
 }
 
-func processImageToPDF(cgImage: CGImage, originalPDFPage: CGPDFPage? = nil, pdfContext: CGContext, pageBounds: CGRect, pageRotation: Int = 0, debug: Bool) -> String {
-    var extractedText = ""
+/// Renders a page to a bitmap for OCR. `pageBounds` has the rotated dimensions.
+/// After an error a background thread may still be using `page` and `document`.
+func renderPageForOCR(_ page: PDFPage, of document: PDFDocument, pageBounds: CGRect) -> Result<CGImage, PageRenderError> {
+    // PDFPage.draw applies rotation automatically, so the rendered bitmap
+    // will have the rotated dimensions.
+    let renderScale: CGFloat = 2.0
+    let renderSize = CGSize(
+        width: pageBounds.width * renderScale,
+        height: pageBounds.height * renderScale
+    )
 
-    let request = VNRecognizeTextRequest()
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
 
-    request.automaticallyDetectsLanguage = true
-    request.usesLanguageCorrection = true
-    request.recognitionLevel = .accurate
-
-    let requestHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-    do {
-        try requestHandler.perform([request])
-    } catch {
-        print("Error: VNImageRequestHandler failed with error: \(error)")
+    guard let context = CGContext(
+        data: nil,
+        width: Int(renderSize.width),
+        height: Int(renderSize.height),
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo.rawValue
+    ) else {
+        return .failure(PageRenderError(reason: "unable to create a rendering context"))
     }
 
-    if let originalPage = originalPDFPage {
-        // Draw the original PDF page directly into the output PDF context.
-        // This preserves the original compressed streams (JBIG2, JPEG, etc.)
-        // and avoids rasterization, keeping the output file size small.
+    context.setFillColor(NSColor.white.cgColor)
+    context.fill(CGRect(origin: .zero, size: renderSize))
+    context.scaleBy(x: renderScale, y: renderScale)
+
+    // Render with a timeout to avoid hanging on corrupt streams (e.g. JBIG2)
+    let rendered = finishesInTime {
+        // PDFPage may not keep its document alive
+        withExtendedLifetime(document) { page.draw(with: .mediaBox, to: context) }
+    }
+    guard rendered else {
+        return .failure(PageRenderError(reason: "rendering timed out after \(pageRenderTimeoutSeconds)s (possibly corrupt)"))
+    }
+
+    guard let cgImage = context.makeImage() else {
+        return .failure(PageRenderError(reason: "unable to create an image from the rendered page"))
+    }
+    return .success(cgImage)
+}
+
+/// Draws the original PDF page directly into the output PDF context.
+/// This preserves the original compressed streams (JBIG2, JPEG, etc.)
+/// and avoids rasterization, keeping the output file size small.
+/// Returns false on timeout: `pdfContext` is then unusable and must be abandoned.
+func drawOriginalPage(_ originalPage: CGPDFPage, of document: PDFDocument, pdfContext: CGContext, pageBounds: CGRect, pageRotation: Int) -> Bool {
+    finishesInTime {
         // CGContext.drawPDFPage ignores /Rotate metadata, so we apply it manually.
         let w = pageBounds.size.width
         let h = pageBounds.size.height
@@ -282,11 +353,24 @@ func processImageToPDF(cgImage: CGImage, originalPDFPage: CGPDFPage? = nil, pdfC
         default:
             break
         }
-        suppressingStderr { pdfContext.drawPDFPage(originalPage) }
+        withExtendedLifetime(document) { pdfContext.drawPDFPage(originalPage) }
         pdfContext.restoreGState()
-    } else {
-        pdfContext.draw(cgImage, in: pageBounds)
     }
+}
+
+/// Recognizes text in `cgImage` and draws it invisibly over the current page of `pdfContext`.
+/// Throws if Vision fails; nothing is drawn in that case. No text found is not an error.
+func addTextLayer(cgImage: CGImage, pdfContext: CGContext, pageBounds: CGRect, debug: Bool) throws -> String {
+    var extractedText = ""
+
+    let request = VNRecognizeTextRequest()
+
+    request.automaticallyDetectsLanguage = true
+    request.usesLanguageCorrection = true
+    request.recognitionLevel = .accurate
+
+    let requestHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    try requestHandler.perform([request])
 
     // Extract text from results
     for observation in request.results ?? [] {
@@ -342,7 +426,7 @@ func processImageToPDF(cgImage: CGImage, originalPDFPage: CGPDFPage? = nil, pdfC
     return extractedText
 }
 
-func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false, redoOCR: Bool = false) -> Result<String, OCRError> {
+func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false, redoOCR: Bool = false) -> Result<OCROutput, OCRError> {
     let pdfURL = URL(fileURLWithPath: pdfPath)
 
     guard let inputPDF = suppressingStderr({ PDFDocument(url: pdfURL) }) else {
@@ -388,8 +472,15 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
         return .failure(.ocrProcessingFailed("Failed to create PDF context"))
     }
 
-    for pageIndex in 0..<inputPDF.pageCount {
-        guard let page = inputPDF.page(at: pageIndex) else { continue }
+    let pageCount = inputPDF.pageCount
+    var document = inputPDF
+    var unrecognizedPages: [UnrecognizedPage] = []
+
+    for pageIndex in 0..<pageCount {
+        let pageNumber = pageIndex + 1
+        guard var page = document.page(at: pageIndex) else {
+            return .failure(.ocrProcessingFailed("Unable to read page \(pageNumber)"))
+        }
 
         let rotation = page.rotation  // 0, 90, 180, or 270
         let mediaBox = page.bounds(for: .mediaBox)
@@ -404,79 +495,73 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
             pageBounds = CGRect(x: 0, y: 0, width: mediaBox.width, height: mediaBox.height)
         }
 
-        // PDFPage.draw applies rotation automatically, so the rendered bitmap
-        // will have the rotated dimensions.
-        let renderScale: CGFloat = 2.0
-        let renderSize = CGSize(
-            width: pageBounds.width * renderScale,
-            height: pageBounds.height * renderScale
-        )
-
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-
-        guard let context = CGContext(
-            data: nil,
-            width: Int(renderSize.width),
-            height: Int(renderSize.height),
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ) else {
-            if debug { print("Warning: Unable to create rendering context for page \(pageIndex + 1)") }
-            continue
-        }
-
-        context.setFillColor(NSColor.white.cgColor)
-        context.fill(CGRect(origin: .zero, size: renderSize))
-        context.scaleBy(x: renderScale, y: renderScale)
-
-        // Render PDF page with a timeout to avoid hanging on corrupt streams (e.g. JBIG2)
-        let renderSemaphore = DispatchSemaphore(value: 0)
-        let renderQueue = DispatchQueue(label: "com.macocrpdf.render.\(pageIndex)")
-        renderQueue.async {
-            suppressingStderr { page.draw(with: .mediaBox, to: context) }
-            renderSemaphore.signal()
-        }
-        let renderResult = renderSemaphore.wait(timeout: .now() + .seconds(pageRenderTimeoutSeconds))
-        if renderResult == .timedOut {
-            print("Warning: Page \(pageIndex + 1) rendering timed out after \(pageRenderTimeoutSeconds)s (possibly corrupt), skipping")
-            continue
-        }
-
-        guard let cgImage = context.makeImage() else {
-            if debug { print("Warning: Unable to get CGImage from page \(pageIndex + 1)") }
-            continue
-        }
-
         if debug {
-            print("Processing page \(pageIndex + 1)/\(inputPDF.pageCount) (rotation: \(rotation)°)...")
+            print("Processing page \(pageNumber)/\(pageCount) (rotation: \(rotation)°)...")
+        }
+
+        var cgImage: CGImage?
+        var failureReason: String?
+
+        switch renderPageForOCR(page, of: document, pageBounds: pageBounds) {
+        case .success(let image):
+            cgImage = image
+        case .failure(let error):
+            failureReason = error.reason
+            // A stuck thread may still be using this document: continue with a fresh copy
+            guard let reopened = suppressingStderr({ PDFDocument(url: pdfURL) }),
+                let reopenedPage = reopened.page(at: pageIndex)
+            else {
+                return .failure(.ocrProcessingFailed("Unable to read page \(pageNumber) again: \(error.reason)"))
+            }
+            document = reopened
+            page = reopenedPage
+        }
+
+        let originalPage = page.pageRef
+        guard originalPage != nil || cgImage != nil else {
+            return .failure(.ocrProcessingFailed("Unable to copy page \(pageNumber)"))
         }
 
         pdfContext.beginPage(mediaBox: &pageBounds)
 
-        let pageText = processImageToPDF(
-            cgImage: cgImage,
-            originalPDFPage: page.pageRef,
-            pdfContext: pdfContext,
-            pageBounds: pageBounds,
-            pageRotation: rotation,
-            debug: debug
-        )
+        if let originalPage = originalPage {
+            guard drawOriginalPage(originalPage, of: document, pdfContext: pdfContext, pageBounds: pageBounds, pageRotation: rotation) else {
+                return .failure(.ocrProcessingFailed("Copying page \(pageNumber) timed out after \(pageRenderTimeoutSeconds)s"))
+            }
+        } else if let cgImage = cgImage {
+            pdfContext.draw(cgImage, in: pageBounds)
+        }
 
-        allExtractedText.append(pageText)
+        if let cgImage = cgImage {
+            do {
+                allExtractedText.append(try addTextLayer(cgImage: cgImage, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug))
+            } catch {
+                failureReason = "text recognition failed: \(error.localizedDescription)"
+            }
+        }
+
         pdfContext.endPage()
+
+        if let reason = failureReason {
+            print("Warning: Page \(pageNumber) was not recognized: \(reason)")
+            unrecognizedPages.append(UnrecognizedPage(number: pageNumber, reason: reason))
+        }
     }
 
     pdfContext.closePDF()
+
+    // Also covers a PDF without pages
+    if unrecognizedPages.count == pageCount {
+        let detail = unrecognizedPages.first.map { "page \($0.number): \($0.reason)" } ?? "the PDF has no pages"
+        return .failure(.ocrProcessingFailed("No page could be recognized (\(detail))"))
+    }
 
     do {
         try pdfData.write(to: URL(fileURLWithPath: outputPDFPath))
         if debug {
             print("PDF saved at \(outputPDFPath)")
         }
-        return .success(allExtractedText)
+        return .success(OCROutput(text: allExtractedText, unrecognizedPages: unrecognizedPages))
     } catch {
         if debug {
             print("Error: Failed to write PDF to file \(outputPDFPath)")
@@ -485,7 +570,7 @@ func processPDF(from pdfPath: String, outputPDFPath: String, debug: Bool = false
     }
 }
 
-func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = false) -> Result<String, OCRError> {
+func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = false) -> Result<OCROutput, OCRError> {
     guard let image = NSImage(contentsOfFile: imagePath),
         let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
     else {
@@ -519,16 +604,25 @@ func recognizeText(from imagePath: String, outputPDFPath: String, debug: Bool = 
     }
 
     pdfContext.beginPage(mediaBox: &pageBounds)
-    let extractedText = processImageToPDF(cgImage: cgImage, originalPDFPage: nil, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug)
+    pdfContext.draw(cgImage, in: pageBounds)
+    let recognition = Result { try addTextLayer(cgImage: cgImage, pdfContext: pdfContext, pageBounds: pageBounds, debug: debug) }
     pdfContext.endPage()
     pdfContext.closePDF()
+
+    let extractedText: String
+    switch recognition {
+    case .success(let text):
+        extractedText = text
+    case .failure(let error):
+        return .failure(.ocrProcessingFailed("Text recognition failed: \(error.localizedDescription)"))
+    }
 
     do {
         try pdfData.write(to: URL(fileURLWithPath: outputPDFPath))
         if debug {
             print("PDF saved at \(outputPDFPath)")
         }
-        return .success(extractedText)
+        return .success(OCROutput(text: extractedText))
     } catch {
         if debug {
             print("Error: Failed to write PDF to file \(outputPDFPath)")
@@ -674,7 +768,7 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
         }
 
         // Process the file (from backup location in inplace mode, original location otherwise)
-        let processResult: Result<String, OCRError>
+        let processResult: Result<OCROutput, OCRError>
 
         if fileExtension == "pdf" {
             processResult = processPDF(from: sourceFilePath, outputPDFPath: outputPath, debug: debug, redoOCR: redoOCR)
@@ -684,13 +778,21 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
 
         // Handle result
         switch processResult {
-        case .success(let text):
+        case .success(let output):
             result.processed += 1
             print("  Successfully saved to \(outputPath)")
             logToFile("Successfully processed: \(fileName) -> \(outputPath)", logPath: logPath)
 
+            if !output.unrecognizedPages.isEmpty {
+                result.incomplete.append((fileName: fileName, pages: output.unrecognizedPageNumbers))
+                print("  Warning: Page(s) \(output.unrecognizedPageNumbers) copied without recognized text")
+                for page in output.unrecognizedPages {
+                    logToFile("Warning: \(fileName): page \(page.number) was not recognized: \(page.reason)", logPath: logPath)
+                }
+            }
+
             // Verify quality
-            if !verifyOCRQuality(text: text) {
+            if !verifyOCRQuality(text: output.text) {
                 result.lowQuality += 1
                 print("  Warning: Low quality OCR detected")
                 logToFile("Warning: Low quality OCR for \(fileName)", logPath: logPath)
@@ -741,7 +843,17 @@ func processBatch(inputDir: String, outputDir: String, inplace: Bool, recursive:
     if result.lowQuality > 0 {
         print("Low Quality: \(result.lowQuality) file(s) (warnings)")
     }
+    if !result.incomplete.isEmpty {
+        print("Incomplete:  \(result.incomplete.count) file(s) (some pages were not recognized)")
+    }
     print("Total Time: \(Int(duration)) seconds")
+
+    if !result.incomplete.isEmpty {
+        print("\nFiles with unrecognized pages:")
+        for (fileName, pages) in result.incomplete {
+            print("  - \(fileName): page(s) \(pages)")
+        }
+    }
 
     if !result.errors.isEmpty {
         print("\nFailed files:")
@@ -861,7 +973,7 @@ if isDirectory.boolValue {
 
     let fileExtension = (inputPath as NSString).pathExtension.lowercased()
 
-    let result: Result<String, OCRError>
+    let result: Result<OCROutput, OCRError>
     if fileExtension == "pdf" {
         result = processPDF(from: inputPath, outputPDFPath: outputPDFPath, debug: debugMode, redoOCR: redoOCRMode)
     } else {
@@ -870,8 +982,11 @@ if isDirectory.boolValue {
 
     // Handle result for single file mode
     switch result {
-    case .success:
+    case .success(let output):
         print("Processing complete! Saved to \(outputPDFPath)")
+        if !output.unrecognizedPages.isEmpty {
+            print("Warning: Page(s) \(output.unrecognizedPageNumbers) copied without recognized text")
+        }
     case .failure(let error):
         switch error {
         case .textLayerExists:

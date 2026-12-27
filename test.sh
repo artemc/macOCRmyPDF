@@ -544,6 +544,121 @@ test_output_same_as_input() {
     assert_success "Original a.pdf is unchanged"
 }
 
+# Create a PDF without a text layer. Each page is "<width> <height> <rotation> <ink|blank>"
+make_test_pdf() {
+    python3 - "$@" <<'PY'
+import sys
+
+pages = [spec.split() for spec in sys.argv[2:]]
+kids = " ".join("%d 0 R" % (3 + 2 * i) for i in range(len(pages)))
+objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+           "<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(pages))]
+for i, (w, h, rotation, kind) in enumerate(pages):
+    w, h = int(w), int(h)
+    ink = "%d %d %d %d re f" % (w // 4, h // 4, w // 2, h // 2) if kind == "ink" else ""
+    objects.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Rotate %s "
+                   "/Resources << >> /Contents %d 0 R >>" % (w, h, rotation, 4 + 2 * i))
+    objects.append("<< /Length %d >>\nstream\n%s\nendstream" % (len(ink), ink))
+
+data, offsets = "%PDF-1.4\n", []
+for number, body in enumerate(objects, 1):
+    offsets.append(len(data))
+    data += "%d 0 obj\n%s\nendobj\n" % (number, body)
+xref = len(data)
+data += "xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+data += "".join("%010d 00000 n \n" % offset for offset in offsets)
+data += "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+open(sys.argv[1], "wb").write(data.encode("ascii"))
+PY
+}
+
+# Print one line per page: size as displayed (rotation applied) and whether anything is drawn on it
+describe_pdf() {
+    if [ ! -x "$TEST_DIR/describe-pdf" ]; then
+        cat > "$TEST_DIR/describe-pdf.swift" <<'SWIFT'
+import CoreGraphics
+import Foundation
+
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+guard let document = CGPDFDocument(url as CFURL) else { exit(1) }
+for number in 1...max(document.numberOfPages, 1) {
+    guard let page = document.page(at: number) else { exit(1) }
+    let box = page.getBoxRect(.mediaBox)
+    let side = 100
+    guard let context = CGContext(
+        data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+        let data = context.data
+    else { exit(1) }
+    context.setFillColor(gray: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+    context.scaleBy(x: CGFloat(side) / box.width, y: CGFloat(side) / box.height)
+    context.drawPDFPage(page)
+    let pixels = data.bindMemory(to: UInt8.self, capacity: side * side)
+    let hasInk = (0..<side * side).contains { pixels[$0] < 128 }
+    let swapped = page.rotationAngle % 180 != 0
+    let width = Int((swapped ? box.height : box.width).rounded())
+    let height = Int((swapped ? box.width : box.height).rounded())
+    print("\(width)x\(height) \(hasInk ? "ink" : "blank")")
+}
+SWIFT
+        swiftc "$TEST_DIR/describe-pdf.swift" -o "$TEST_DIR/describe-pdf" || return 1
+    fi
+    "$TEST_DIR/describe-pdf" "$1"
+}
+
+# Test 19: Every page of a PDF is kept
+test_multipage_pdf() {
+    echo -e "\n${BLUE}=== Test 19: Multi-page PDF Keeps All Pages ===${NC}"
+
+    mkdir -p "$TEST_DIR/pages"
+    make_test_pdf "$TEST_DIR/pages/in.pdf" "300 400 0 ink" "320 420 90 ink" "340 440 0 blank" "360 460 180 ink" "380 480 270 ink"
+    assert_success "Multi-page sample is created"
+
+    # Pages without any text are not an error
+    OUTPUT=$(./macocrpdf "$TEST_DIR/pages/in.pdf" "$TEST_DIR/pages/out.pdf" 2>&1)
+    assert_success "Multi-page PDF is processed"
+
+    EXPECTED=$(printf '300x400 ink\n420x320 ink\n340x440 blank\n360x460 ink\n480x380 ink')
+    [ "$(describe_pdf "$TEST_DIR/pages/out.pdf")" = "$EXPECTED" ]
+    assert_success "Page count, order, sizes and content are kept"
+
+    ! echo "$OUTPUT" | grep -q "Warning"
+    assert_success "No warnings for pages without text"
+}
+
+# Test 20: A page that cannot be rendered for OCR is kept without a text layer
+test_unrenderable_page() {
+    echo -e "\n${BLUE}=== Test 20: Unrenderable Page Is Kept and Reported ===${NC}"
+
+    # The bitmap for a page this big does not fit in the address space
+    local huge="10000000 10000000 0 ink"
+    mkdir -p "$TEST_DIR/unrenderable"
+    make_test_pdf "$TEST_DIR/unrenderable/partial.pdf" "300 400 0 ink" "$huge" "320 420 0 ink"
+    make_test_pdf "$TEST_DIR/huge.pdf" "$huge"
+
+    # Clear log
+    rm -f ocr-process.log
+
+    OUTPUT=$(./macocrpdf "$TEST_DIR/unrenderable/" 2>&1)
+    assert_success "Exit code 0 when only some pages are not recognized"
+
+    EXPECTED=$(printf '300x400 ink\n10000000x10000000 ink\n320x420 ink')
+    [ "$(describe_pdf "$TEST_DIR/unrenderable-ocr/partial.pdf")" = "$EXPECTED" ]
+    assert_success "Unrenderable page is kept in its place"
+
+    echo "$OUTPUT" | grep -q "Warning: Page 2 was not recognized: "
+    assert_success "Page number and reason are printed without --debug"
+    echo "$OUTPUT" | grep -q "partial.pdf: page(s) 2"
+    assert_success "Summary lists the unrecognized page"
+    assert_contains "ocr-process.log" "Warning: partial.pdf: page 2 was not recognized: "
+
+    ./macocrpdf "$TEST_DIR/huge.pdf" "$TEST_DIR/huge-out.pdf" > /dev/null 2>&1
+    [ $? -eq 1 ]
+    assert_success "Exit code 1 when no page could be recognized"
+    assert_file_not_exists "$TEST_DIR/huge-out.pdf"
+}
+
 # Run all tests
 main() {
     echo -e "${BLUE}╔════════════════════════════════════════════╗${NC}"
@@ -570,6 +685,8 @@ main() {
     test_name_conflicts
     test_inplace_name_conflict
     test_output_same_as_input
+    test_multipage_pdf
+    test_unrenderable_page
 
     # Summary
     echo -e "\n${BLUE}╔════════════════════════════════════════════╗${NC}"
