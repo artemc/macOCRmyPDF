@@ -1,16 +1,19 @@
 name: CI
 
+# Pushes only to main: a branch is checked by its pull request, and Macs are too scarce to do it twice.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A cancelled run would lose its place in the queue for a Mac.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   # GitHub is often out of one kind of Mac; retry.yml starts dropped jobs again.
@@ -22,8 +25,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      # The same target as in a release, so that an API newer than macOS 12 fails here.
       - name: Build
-        run: swiftc macocrpdf.swift -o macocrpdf
+        run: swiftc -target "$(uname -m)-apple-macos12.0" macocrpdf.swift -o macocrpdf
       - name: Test
         run: ./test.sh

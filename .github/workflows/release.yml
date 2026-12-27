@@ -1,0 +1,228 @@
+name: Release
+
+# A vX.Y.Z tag on main publishes a release and updates the Homebrew formula.
+# A pull request touching these files, or a manual run, does everything except publishing.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash  # adds pipefail
+
+jobs:
+  # Before the builds, so that a wrong tag does not wait for a Mac.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # main, to look for the tag in it
+
+      - name: Check version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=0.0.0
+          publish=false
+          if [ "$EVENT" = push ]; then
+            if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Tag $TAG is not vX.Y.Z"; exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::Tag $TAG is not on main"; exit 1
+            fi
+            version="${TAG#v}"
+            publish=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  # GitHub is often out of one kind of Mac and then drops the job, so both kinds try.
+  # Either one is enough: each builds the same universal binary.
+  # retry.yml looks for a successful job whose name starts with "build".
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          for arch in arm64 x86_64; do
+            swiftc -O -target "$arch-apple-macos12.0" macocrpdf.swift -o "$RUNNER_TEMP/macocrpdf-$arch"
+          done
+          lipo -create "$RUNNER_TEMP/macocrpdf-arm64" "$RUNNER_TEMP/macocrpdf-x86_64" -output macocrpdf
+          # Apple Silicon does not run unsigned code.
+          codesign --force --sign - macocrpdf
+
+      - name: Check binary
+        run: |
+          codesign --verify --strict --verbose=2 macocrpdf
+          lipo macocrpdf -verify_arch arm64 x86_64
+          for arch in arm64 x86_64; do
+            minos=$(otool -arch "$arch" -l macocrpdf | awk '$1 == "minos" {print $2}')
+            echo "$arch: macOS $minos"
+            test "$minos" = 12.0
+          done
+
+      # Tests ./macocrpdf as it is, without rebuilding.
+      - name: Test
+        run: ./test.sh
+
+      - name: Package
+        id: package
+        env:
+          COPYFILE_DISABLE: 1  # no ._* files in the archive
+        run: |
+          name="macocrpdf-$VERSION"
+          mkdir -p "dist/$name"
+          cp macocrpdf LICENSE README.md "dist/$name/"
+          tar -czf "dist/$name-macos-universal.tar.gz" -C dist "$name"
+          tar -tzf "dist/$name-macos-universal.tar.gz"
+          echo "sha256=$(shasum -a 256 "dist/$name-macos-universal.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # The real formula, except that the archive is local.
+      - name: Install with Homebrew
+        env:
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          bash scripts/write-formula.sh "$VERSION" "$SHA256"
+          tap="$RUNNER_TEMP/tap"
+          mkdir -p "$tap/Formula"
+          sed "s|^  url .*|  url \"file://$PWD/dist/macocrpdf-$VERSION-macos-universal.tar.gz\"|" \
+            Formula/macocrpdf.rb > "$tap/Formula/macocrpdf.rb"
+          grep -F 'url "file://' "$tap/Formula/macocrpdf.rb"
+          git -C "$tap" init -q -b main
+          git -C "$tap" add .
+          git -C "$tap" -c user.name=ci -c user.email=ci@localhost commit -qm formula
+          brew tap artemc/macocrmypdf "$tap"
+          brew install artemc/macocrmypdf/macocrpdf
+          brew test artemc/macocrmypdf/macocrpdf
+          installed="$(brew --prefix)/bin/macocrpdf"
+          "$installed" --help > /dev/null
+          brew uninstall artemc/macocrmypdf/macocrpdf
+          test ! -e "$installed"
+
+      # Only after every check above, because publishing takes whichever archive is here.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.runner }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true  # when the whole run is repeated
+          retention-days: 14
+
+  publish:
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          path: artifacts
+
+      # Not an error: the failed builds already mark the run as failed, and
+      # retry.yml repeats a run only if every failure in it is a missing Mac.
+      - name: Find archive
+        id: archive
+        run: |
+          mkdir -p artifacts
+          path=$(find artifacts -name "macocrpdf-$VERSION-macos-universal.tar.gz" | sort | head -n 1)
+          [ -n "$path" ] || echo "::warning::No Mac finished the build, nothing to publish"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      # An archive that is already published is never replaced: people may have its hash.
+      - name: Publish release
+        if: steps.archive.outputs.path != ''
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.path }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## Install
+
+          ```sh
+          brew tap artemc/macocrmypdf https://github.com/artemc/macOCRmyPDF
+          brew install artemc/macocrmypdf/macocrpdf
+          ```
+
+          To update: `brew update && brew upgrade macocrpdf`. Requires macOS 12 or later, Apple Silicon or Intel.
+          NOTES
+          if ! gh release view "$TAG" --json tagName; then
+            gh release create "$TAG" "$ARCHIVE" --verify-tag --title "macocrpdf $VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          else
+            uploaded=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+            if ! grep -qxF "$(basename "$ARCHIVE")" <<<"$uploaded"; then
+              gh release upload "$TAG" "$ARCHIVE" --clobber
+            fi
+            # An interrupted run leaves a draft.
+            gh release edit "$TAG" --draft=false
+          fi
+
+      # After the release, so that the formula never points at a missing file.
+      - name: Update formula
+        if: steps.archive.outputs.path != ''
+        run: |
+          # The hash of what is really in the release, which may come from an earlier run.
+          archive="macocrpdf-$VERSION-macos-universal.tar.gz"
+          gh release download "$TAG" --pattern "$archive" --dir "$RUNNER_TEMP/published" --clobber
+          sha256=$(sha256sum "$RUNNER_TEMP/published/$archive" | cut -d' ' -f1)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Again if somebody pushes to main in between.
+          for _ in 1 2 3; do
+            git fetch -q origin main
+            git checkout -q -B main FETCH_HEAD
+            current=$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/macocrpdf.rb 2>/dev/null || true)
+            if [ "$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+              echo "The formula already has the newer version $current"; exit 0
+            fi
+            bash scripts/write-formula.sh "$VERSION" "$sha256"
+            git add Formula/macocrpdf.rb
+            if git diff --cached --quiet; then echo "The formula is up to date"; exit 0; fi
+            git commit -qm "Update formula to $VERSION"
+            if git push origin main; then exit 0; fi
+          done
+          echo "::error::Could not push the formula to main"; exit 1
