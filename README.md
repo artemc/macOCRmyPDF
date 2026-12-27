@@ -8,7 +8,7 @@ documents are not sent anywhere.
 
 <p><picture>
   <source media="(max-width: 600px)" srcset="docs/macocrpdf-narrow.webp">
-  <img src="docs/macocrpdf.webp" alt="Searching scan.pdf for a word finds nothing. After the command macocrpdf scan.pdf the same search in scan_ocr.pdf finds it twice">
+  <img src="docs/macocrpdf.webp" alt="The command macocrpdf scan.pdf makes scan_ocr.pdf. Searching for a word finds nothing in scan.pdf and finds it twice in scan_ocr.pdf">
 </picture></p>
 
 ## Quick start
