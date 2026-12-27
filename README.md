@@ -2,6 +2,9 @@
 
 **Search and copy text in scanned PDFs and photos on your Mac.**
 
+A fork of [m8rge/macOCRmyPDF](https://github.com/m8rge/macOCRmyPDF) that keeps the
+original quality of scans, can redo bad OCR and installs with Homebrew.
+
 One command adds an invisible text layer. The page looks the same, but now you can
 find a word, select a line and copy it. macOS recognizes the text itself, so your
 documents are not sent anywhere.
@@ -68,7 +71,6 @@ Found a problem? [Open an issue](https://github.com/artemc/macOCRmyPDF/issues).
 
 MIT
 
-This is a fork of [m8rge/macOCRmyPDF](https://github.com/m8rge/macOCRmyPDF).
 Text is recognized by [Apple's Vision framework](https://developer.apple.com/documentation/vision).
 The background in the picture is a
 [photo by Taylor Leopold](https://unsplash.com/photos/OHS0yA7OkrQ)
