@@ -1,0 +1,80 @@
+name: Retry
+
+# GitHub is often out of Macs and drops a job after 15 minutes in the queue.
+# Starts such jobs again. A run with a real failure is left alone.
+# The schedule is only a fallback: GitHub starts scheduled runs hours late or not at all.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  retry:
+    if: >-
+      github.event_name != 'workflow_run'
+      || contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      # Spreads the 50 re-runs that GitHub allows over about a day.
+      - name: Wait for a Mac to free up
+        if: github.event_name == 'workflow_run'
+        run: sleep 900
+
+      - name: Retry jobs that got no Mac
+        run: |
+          set -euo pipefail
+          api="repos/$GH_REPO"
+
+          should_retry() {
+            local jobs id conclusion name notes dropped=1
+            # Repeating an old commit would cancel the run of the new one.
+            if [ "$(gh api "$api/commits/$ref" --jq .sha 2>/dev/null)" != "$sha" ]; then
+              echo "  the branch has moved on or is gone"; return 1
+            fi
+            if [ "$event" = pull_request ] &&
+              [ "$(gh pr list --head "$ref" --state open --json number --jq length)" = 0 ]; then
+              echo "  the pull request is closed"; return 1
+            fi
+            jobs=$(gh api "$api/actions/runs/$run/jobs?per_page=100" \
+              --jq '.jobs[] | [.id, .conclusion, .name] | @tsv') || return 1
+            # One Mac is enough for a release, and repeating it would publish twice.
+            if [ "$workflow" = Release ] && grep -qP '\tsuccess\tbuild' <<<"$jobs"; then
+              echo "  a build has already succeeded"; return 1
+            fi
+            while IFS=$'\t' read -r id conclusion name; do
+              case "$conclusion" in success|skipped) continue ;; esac
+              notes=$(gh api "$api/check-runs/$id/annotations" --jq '.[].message') || return 1
+              if ! grep -qE 'not acquired by Runner|lost communication with the server' <<<"$notes"; then
+                echo "  $name: $conclusion for another reason"; return 1
+              fi
+              dropped=0
+            done <<<"$jobs"
+            return $dropped
+          }
+
+          # The newest run of each workflow on each branch; GitHub allows 50 re-runs of one run.
+          runs=$(gh api "$api/actions/runs?per_page=100" --jq '
+            [.workflow_runs[] | select(.name == "CI" or .name == "Release")]
+            | group_by([.name, .head_branch]) | map(max_by(.id)) | .[]
+            | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
+            | select(.run_attempt <= 50 and (.created_at | fromdate) > now - 7 * 86400)
+            | [.id, .name, .event, .head_sha, .head_branch] | @tsv')
+          while IFS=$'\t' read -r run workflow event sha ref; do
+            [ -n "$run" ] || continue
+            echo "$workflow $run on $ref"
+            if should_retry; then gh run rerun "$run" --failed && echo "  started again" || true; fi
+          done <<<"$runs"
